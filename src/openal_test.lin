@@ -1,0 +1,457 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.ffi
+import std.testing
+
+// --- Offline Unit Tests (always run, no native OpenAL shared library required) ---
+
+@Test
+fun TestOpenAlConstants(t: ^testing.Test) {
+	// Boolean & error constants
+	t.Equal(AL_FALSE, 0)
+	t.Equal(AL_TRUE, 1)
+	t.Equal(AL_NO_ERROR, 0)
+	t.Equal(AL_INVALID_NAME, 0xA001)
+	t.Equal(AL_INVALID_ENUM, 0xA002)
+	t.Equal(AL_INVALID_VALUE, 0xA003)
+	t.Equal(AL_INVALID_OPERATION, 0xA004)
+	t.Equal(AL_OUT_OF_MEMORY, 0xA005)
+
+	// ALC error constants
+	t.Equal(ALC_NO_ERROR, 0)
+	t.Equal(ALC_INVALID_DEVICE, 0xA001)
+	t.Equal(ALC_INVALID_CONTEXT, 0xA002)
+	t.Equal(ALC_INVALID_ENUM, 0xA003)
+	t.Equal(ALC_INVALID_VALUE, 0xA004)
+	t.Equal(ALC_OUT_OF_MEMORY, 0xA005)
+
+	// 3D spatial & playback constants
+	t.Equal(AL_PITCH, 0x1003)
+	t.Equal(AL_POSITION, 0x1004)
+	t.Equal(AL_DIRECTION, 0x1005)
+	t.Equal(AL_VELOCITY, 0x1006)
+	t.Equal(AL_LOOPING, 0x1007)
+	t.Equal(AL_BUFFER, 0x1009)
+	t.Equal(AL_GAIN, 0x100A)
+	t.Equal(AL_ORIENTATION, 0x100F)
+	t.Equal(AL_SOURCE_STATE, 0x1010)
+	t.Equal(AL_INITIAL, 0x1011)
+	t.Equal(AL_PLAYING, 0x1012)
+	t.Equal(AL_PAUSED, 0x1013)
+	t.Equal(AL_STOPPED, 0x1014)
+
+	// PCM buffer formats
+	t.Equal(AL_FORMAT_MONO8, 0x1100)
+	t.Equal(AL_FORMAT_MONO16, 0x1101)
+	t.Equal(AL_FORMAT_STEREO8, 0x1102)
+	t.Equal(AL_FORMAT_STEREO16, 0x1103)
+
+	// Distance models
+	t.Equal(AL_INVERSE_DISTANCE, 0xD001)
+	t.Equal(AL_INVERSE_DISTANCE_CLAMPED, 0xD002)
+	t.Equal(AL_LINEAR_DISTANCE, 0xD003)
+	t.Equal(AL_LINEAR_DISTANCE_CLAMPED, 0xD004)
+	t.Equal(AL_EXPONENT_DISTANCE, 0xD005)
+	t.Equal(AL_EXPONENT_DISTANCE_CLAMPED, 0xD006)
+}
+
+@Test
+fun TestErrorTypesAndConversions(t: ^testing.Test) {
+	t.Equal(ErrorCodeName(ERR_LIBRARY_NOT_FOUND), "ERR_LIBRARY_NOT_FOUND")
+	t.Equal(ErrorCodeName(ERR_SYMBOL_NOT_FOUND), "ERR_SYMBOL_NOT_FOUND")
+	t.Equal(ErrorCodeName(ERR_INVALID_HANDLE), "ERR_INVALID_HANDLE")
+	t.Equal(ErrorCodeName(ERR_INVALID_ARGUMENT), "ERR_INVALID_ARGUMENT")
+	t.Equal(ErrorCodeName(ERR_AL_ERROR), "ERR_AL_ERROR")
+	t.Equal(ErrorCodeName(ERR_ALC_ERROR), "ERR_ALC_ERROR")
+	t.Equal(ErrorCodeName(ERR_OPERATION_FAILED), "ERR_OPERATION_FAILED")
+	t.Equal(ErrorCodeName(-999), "ERR_UNKNOWN")
+
+	t.Equal(AlErrorName(AL_NO_ERROR), "AL_NO_ERROR")
+	t.Equal(AlErrorName(AL_INVALID_NAME), "AL_INVALID_NAME")
+	t.Equal(AlErrorName(AL_INVALID_ENUM), "AL_INVALID_ENUM")
+	t.Equal(AlErrorName(AL_INVALID_VALUE), "AL_INVALID_VALUE")
+	t.Equal(AlErrorName(AL_INVALID_OPERATION), "AL_INVALID_OPERATION")
+	t.Equal(AlErrorName(AL_OUT_OF_MEMORY), "AL_OUT_OF_MEMORY")
+	t.Equal(AlErrorName(0x9999), "AL_UNKNOWN_ERROR")
+
+	t.Equal(AlcErrorName(ALC_NO_ERROR), "ALC_NO_ERROR")
+	t.Equal(AlcErrorName(ALC_INVALID_DEVICE), "ALC_INVALID_DEVICE")
+	t.Equal(AlcErrorName(ALC_INVALID_CONTEXT), "ALC_INVALID_CONTEXT")
+	t.Equal(AlcErrorName(ALC_INVALID_ENUM), "ALC_INVALID_ENUM")
+	t.Equal(AlcErrorName(ALC_INVALID_VALUE), "ALC_INVALID_VALUE")
+	t.Equal(AlcErrorName(ALC_OUT_OF_MEMORY), "ALC_OUT_OF_MEMORY")
+	t.Equal(AlcErrorName(0x9999), "ALC_UNKNOWN_ERROR")
+
+	let loadErr = LoadError.New(ERR_LIBRARY_NOT_FOUND, "missing openal")
+	let missing = OpenAlError.FromLoadError(loadErr)
+	t.Assert(missing.IsLibraryMissing())
+	t.Assert(!missing.IsInvalidHandle())
+	t.Assert(!missing.IsAlError())
+	t.Assert(missing.ToString().Contains("ERR_LIBRARY_NOT_FOUND"))
+	t.Assert(missing.ToString().Contains("missing openal"))
+
+	let handleErr = OpenAlError.New(ERR_INVALID_HANDLE, "source destroyed")
+	t.Assert(handleErr.IsInvalidHandle())
+	t.Assert(!handleErr.IsInvalidArgument())
+
+	let argErr = OpenAlError.New(ERR_INVALID_ARGUMENT, "negative gain")
+	t.Assert(argErr.IsInvalidArgument())
+
+	let alErr = OpenAlError.FromAlError(AL_INVALID_VALUE, "alSourcef(AL_GAIN)")
+	t.Assert(alErr.IsAlError())
+	t.Equal(alErr.alCode, AL_INVALID_VALUE)
+	t.Assert(alErr.ToString().Contains("AL_INVALID_VALUE"))
+	t.Assert(alErr.ToString().Contains("alSourcef(AL_GAIN)"))
+
+	let alcErr = OpenAlError.FromAlcError(ALC_INVALID_CONTEXT, "alcMakeContextCurrent")
+	t.Assert(alcErr.IsAlcError())
+	t.Equal(alcErr.alCode, ALC_INVALID_CONTEXT)
+	t.Assert(alcErr.ToString().Contains("ALC_INVALID_CONTEXT"))
+}
+
+@Test
+fun TestVec3AndOrientation(t: ^testing.Test) {
+	let zero = Vec3.Zero()
+	t.Assert(zero.Equals(Vec3.New(0.0, 0.0, 0.0)))
+
+	let fwd = Vec3.Forward()
+	t.Assert(fwd.Equals(Vec3.New(0.0, 0.0, -1.0)))
+
+	let up = Vec3.Up()
+	t.Assert(up.Equals(Vec3.New(0.0, 1.0, 0.0)))
+
+	let defOrient = Orientation.Default()
+	t.Assert(defOrient.at.Equals(fwd))
+	t.Assert(defOrient.up.Equals(up))
+
+	let custom = Orientation.New(Vec3.New(1.0, 0.0, 0.0), Vec3.New(0.0, 1.0, 0.0))
+	t.Assert(!custom.Equals(defOrient))
+	let arr = custom.ToArray()
+	t.Equal(arr.Len(), 6)
+	t.Equal(arr[0], 1.0 as F32)
+	t.Equal(arr[1], 0.0 as F32)
+	t.Equal(arr[2], 0.0 as F32)
+	t.Equal(arr[3], 0.0 as F32)
+	t.Equal(arr[4], 1.0 as F32)
+	t.Equal(arr[5], 0.0 as F32)
+
+	let ver = AlcVersion.New(1, 1)
+	t.Equal(ver.major, 1)
+	t.Equal(ver.minor, 1)
+	t.Equal(ver.ToString(), "1.1")
+}
+
+@Test
+fun TestEnumsRoundTrip(t: ^testing.Test) {
+	// BufferFormat
+	t.Equal(BufferFormat.Mono8.ToRaw(), AL_FORMAT_MONO8)
+	t.Equal(BufferFormat.Mono8.Channels(), 1)
+	t.Equal(BufferFormat.Mono8.BytesPerSample(), 1)
+	t.Equal(BufferFormat.Mono8.FrameBytes(), 1)
+	t.Equal(BufferFormat.Mono8.Name(), "Mono8")
+
+	t.Equal(BufferFormat.Mono16.ToRaw(), AL_FORMAT_MONO16)
+	t.Equal(BufferFormat.Mono16.FrameBytes(), 2)
+	t.Equal(BufferFormat.Stereo8.ToRaw(), AL_FORMAT_STEREO8)
+	t.Equal(BufferFormat.Stereo8.FrameBytes(), 2)
+	t.Equal(BufferFormat.Stereo16.ToRaw(), AL_FORMAT_STEREO16)
+	t.Equal(BufferFormat.Stereo16.Channels(), 2)
+	t.Equal(BufferFormat.Stereo16.BytesPerSample(), 2)
+	t.Equal(BufferFormat.Stereo16.FrameBytes(), 4)
+	t.Equal(BufferFormat.Stereo16.Name(), "Stereo16")
+
+	match BufferFormat.FromRaw(AL_FORMAT_STEREO16) {
+		.Some(f) => t.Equal(f.Name(), "Stereo16")
+		.None => t.Fail("expected Stereo16")
+	}
+	match BufferFormat.FromRaw(0x9999) {
+		.Some(_) => t.Fail("expected .None for unknown BufferFormat")
+		.None => {}
+	}
+
+	// SourceState
+	t.Equal(SourceState.Initial.ToRaw(), AL_INITIAL)
+	t.Equal(SourceState.Playing.ToRaw(), AL_PLAYING)
+	t.Equal(SourceState.Paused.ToRaw(), AL_PAUSED)
+	t.Equal(SourceState.Stopped.ToRaw(), AL_STOPPED)
+	t.Assert(SourceState.Playing.IsPlaying())
+	t.Assert(!SourceState.Playing.IsPaused())
+	t.Assert(SourceState.Paused.IsPaused())
+	t.Assert(SourceState.Stopped.IsStopped())
+	t.Equal(SourceState.Playing.Name(), "Playing")
+
+	match SourceState.FromRaw(AL_PAUSED) {
+		.Some(s) => t.Assert(s.IsPaused())
+		.None => t.Fail("expected Paused")
+	}
+	match SourceState.FromRaw(0x9999) {
+		.Some(_) => t.Fail("expected .None for unknown SourceState")
+		.None => {}
+	}
+
+	// DistanceModel
+	t.Equal(DistanceModel.None.ToRaw(), AL_NONE)
+	t.Equal(DistanceModel.InverseDistanceClamped.ToRaw(), AL_INVERSE_DISTANCE_CLAMPED)
+	t.Equal(DistanceModel.LinearDistance.ToRaw(), AL_LINEAR_DISTANCE)
+	t.Equal(DistanceModel.ExponentDistanceClamped.ToRaw(), AL_EXPONENT_DISTANCE_CLAMPED)
+	t.Equal(DistanceModel.LinearDistanceClamped.Name(), "LinearDistanceClamped")
+
+	match DistanceModel.FromRaw(AL_LINEAR_DISTANCE_CLAMPED) {
+		.Some(m) => t.Equal(m.Name(), "LinearDistanceClamped")
+		.None => t.Fail("expected LinearDistanceClamped")
+	}
+	match DistanceModel.FromRaw(0x9999) {
+		.Some(_) => t.Fail("expected .None for unknown DistanceModel")
+		.None => {}
+	}
+}
+
+@Test
+fun TestContextAttributesAndValidation(t: ^testing.Test) {
+	let defAttrs = ContextAttributes.Default()
+	match defAttrs.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("default attributes should be valid: " + e.ToString())
+	}
+	let rawDef = defAttrs.ToRawAttrList()
+	t.Equal(rawDef.Len(), 1)
+	t.Equal(rawDef[0], 0)
+
+	let custom = ContextAttributes{
+		frequency: 48000
+		refresh: 60
+		sync: true
+		monoSources: 32
+		stereoSources: 8
+	}
+	match custom.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("custom attributes should be valid: " + e.ToString())
+	}
+	let rawCustom = custom.ToRawAttrList()
+	// 5 pairs + trailing 0 = 11 elements
+	t.Equal(rawCustom.Len(), 11)
+	t.Equal(rawCustom[0], ALC_FREQUENCY)
+	t.Equal(rawCustom[1], 48000)
+	t.Equal(rawCustom[10], 0)
+
+	let badFreq = ContextAttributes{
+		frequency: -44100
+		refresh: 0
+		sync: false
+		monoSources: 0
+		stereoSources: 0
+	}
+	match badFreq.Validate() {
+		.Ok(_) => t.Fail("negative frequency should fail validation")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+
+	// Internal parameter validators
+	match ValidateNonNegative("gain", -0.1) {
+		.Ok(_) => t.Fail("negative gain should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidatePositive("pitch", 0.0) {
+		.Ok(_) => t.Fail("zero pitch should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateAngle("coneInnerAngle", 400.0) {
+		.Ok(_) => t.Fail("angle > 360 should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateBufferUpload(.Stereo16, 6, 44100) {
+		.Ok(_) => t.Fail("misaligned Stereo16 byte length should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateBufferUpload(.Stereo16, 8, 0) {
+		.Ok(_) => t.Fail("zero sampleRate should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateBufferUpload(.Stereo16, 8, 44100) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid Stereo16 upload should pass: " + e.ToString())
+	}
+}
+
+@Test
+fun TestParseDoubleNullStrings(t: ^testing.Test) {
+	let empty = ParseDoubleNullStrings(.None)
+	t.Equal(empty.Len(), 0)
+
+	// Synthetic double-null-terminated buffer: "OpenAL Soft\0HDMI\0\0"
+	let raw: List[U8] = [79, 112, 101, 110, 65, 76, 32, 83, 111, 102, 116, 0, 72, 68, 77, 73, 0, 0]
+	var names: List[String] = []
+	fixed (raw) {
+		names = ParseDoubleNullStrings(.Some(unsafe raw.AsPtr()))
+	}
+	t.Equal(names.Len(), 2)
+	t.Equal(names[0], "OpenAL Soft")
+	t.Equal(names[1], "HDMI")
+}
+
+@Test
+fun TestLibraryResolutionAndMissingBackend(t: ^testing.Test) {
+	let win = ResolveLibraryCandidates("C:\\custom\\soft_oal.dll", "", "windows")
+	t.Assert(win.Len() >= 3)
+	t.Equal(win[0], "C:\\custom\\soft_oal.dll")
+	t.Equal(win[1], "soft_oal.dll")
+	t.Equal(win[2], "OpenAL32.dll")
+
+	let mac = ResolveLibraryCandidates("", "/opt/custom/libopenal.dylib", "macos")
+	t.Assert(mac.Len() >= 2)
+	t.Equal(mac[0], "/opt/custom/libopenal.dylib")
+	t.Equal(mac[1], "libopenal.1.dylib")
+
+	let linux = ResolveLibraryCandidates("", "", "linux")
+	t.Assert(linux.Len() >= 2)
+	t.Equal(linux[0], "libopenal.so.1")
+	t.Equal(linux[1], "libopenal.so")
+
+	let cands = CandidateLibraryPaths("__explicit_openal_override__")
+	t.Assert(cands.Len() >= 2)
+	t.Equal(cands[0], "__explicit_openal_override__")
+
+	// Loading from a non-existent library path must return ERR_LIBRARY_NOT_FOUND cleanly.
+	match OpenDeviceFrom("__nonexistent_openal_shared_lib_xyz__", "") {
+		.Ok(dev) => {
+			dev.Close()
+			t.Fail("expected ERR_LIBRARY_NOT_FOUND for nonexistent library")
+		}
+		.Err(e) => {
+			t.Assert(e.IsLibraryMissing())
+			t.Equal(e.code, ERR_LIBRARY_NOT_FOUND)
+		}
+	}
+
+	// IsAvailable() must never panic regardless of whether OpenAL is installed on this host.
+	let avail = IsAvailable()
+	if avail {
+		t.Assert(LoadedLibraryPath().Len() > 0)
+	}
+}
+
+// --- End-to-End Live OpenAL Tests (auto-run when OpenAL Soft / OpenAL32 is installed) ---
+
+@Test
+fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
+	if !IsAvailable() { return }
+
+	let dev = match OpenDefaultDevice() {
+
+		.Ok(d) => d
+		.Err(_) => return
+	}
+
+	defer dev.Close()
+	t.Assert(dev.IsValid())
+
+	let ctx = match dev.CreateContext() {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("CreateContext failed: " + e.ToString())
+			return
+		}
+	}
+
+	defer ctx.Destroy()
+	t.Assert(ctx.IsValid())
+
+	match ctx.MakeCurrent() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("MakeCurrent failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Query info & 3D global settings
+	match ctx.SetDistanceModel(.InverseDistanceClamped) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetDistanceModel failed: " + e.ToString())
+	}
+	match ctx.SetListenerPosition(Vec3.New(1.0, 2.0, 3.0)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetListenerPosition failed: " + e.ToString())
+	}
+	match ctx.GetListenerPosition() {
+		.Ok(p) => t.Assert(p.Equals(Vec3.New(1.0, 2.0, 3.0)))
+		.Err(e) => t.Fail("GetListenerPosition failed: " + e.ToString())
+	}
+	match ctx.SetListenerOrientation(Orientation.Default()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetListenerOrientation failed: " + e.ToString())
+	}
+	match ctx.SetListenerGain(0.75) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetListenerGain failed: " + e.ToString())
+	}
+
+	// Buffer creation & PCM upload
+	let buf = match ctx.CreateBuffer() {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("CreateBuffer failed: " + e.ToString())
+			return
+		}
+	}
+	defer buf.Destroy()
+
+	let samples: List[I16] = [0, 1000, 2000, 1000, 0, -1000, -2000, -1000]
+	match buf.SetDataI16(.Mono16, samples, 44100) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetDataI16 failed: " + e.ToString())
+	}
+	match buf.Frequency() {
+		.Ok(hz) => t.Equal(hz, 44100)
+		.Err(e) => t.Fail("Frequency failed: " + e.ToString())
+	}
+	match buf.Channels() {
+		.Ok(ch) => t.Equal(ch, 1)
+		.Err(e) => t.Fail("Channels failed: " + e.ToString())
+	}
+
+	// Source creation & 3D spatial properties
+	let src = match ctx.CreateSource() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("CreateSource failed: " + e.ToString())
+			return
+		}
+	}
+	defer src.Destroy()
+
+	match src.SetBuffer(buf) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetBuffer failed: " + e.ToString())
+	}
+	match src.SetPosition(Vec3.New(-3.0, 0.5, 4.0)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetPosition failed: " + e.ToString())
+	}
+	match src.GetPosition() {
+		.Ok(p) => t.Assert(p.Equals(Vec3.New(-3.0, 0.5, 4.0)))
+		.Err(e) => t.Fail("GetPosition failed: " + e.ToString())
+	}
+	match src.SetLooping(true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("SetLooping failed: " + e.ToString())
+	}
+	match src.IsLooping() {
+		.Ok(looping) => t.Assert(looping)
+		.Err(e) => t.Fail("IsLooping failed: " + e.ToString())
+	}
+	match src.State() {
+		.Ok(st) => t.Equal(st.Name(), "Initial")
+		.Err(e) => t.Fail("State failed: " + e.ToString())
+	}
+
+	// Post-destroy handle safety
+	src.Destroy()
+	t.Assert(!src.IsValid())
+	match src.Play() {
+		.Ok(_) => t.Fail("Play on destroyed source should fail")
+		.Err(e) => t.Assert(e.IsInvalidHandle())
+	}
+}

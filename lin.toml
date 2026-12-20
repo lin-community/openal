@@ -1,0 +1,9 @@
+[package]
+name = "openal"
+version = "0.1.0"
+entry = "src"
+description = "OpenAL 1.1 (OpenAL Soft) dynamic FFI bindings and idiomatic 3D spatial audio wrappers for Lin."
+description_zh = "基于 std.ffi 动态加载的 Lin 语言 OpenAL 1.1（OpenAL Soft）绑定与惯用 3D 空间音频封装库。"
+license = "Apache-2.0"
+
+[dependencies]

@@ -1,0 +1,1652 @@
+//! Idiomatic OpenAL 1.1 (OpenAL Soft) 3D spatial audio wrapper for Lin.
+//!
+//! Built on top of the `bindgen --mode dynamic` raw bindings in `src/raw.lin`,
+//! providing structured errors, `defer`-safe RAII handles (`Device`, `Context`,
+//! `Buffer`, `Source`), and ergonomic 3D listener/source spatial audio APIs.
+
+import std.ffi
+
+// --- Binding Error Codes ---
+// Note: ERR_LIBRARY_NOT_FOUND (-1) and ERR_SYMBOL_NOT_FOUND (-2) are defined in `src/raw.lin`.
+
+pub const ERR_INVALID_HANDLE: I32 = -3
+pub const ERR_INVALID_ARGUMENT: I32 = -4
+pub const ERR_AL_ERROR: I32 = -5
+pub const ERR_ALC_ERROR: I32 = -6
+pub const ERR_OPERATION_FAILED: I32 = -7
+
+/// Returns a human-readable symbolic name for an `openal` binding error code.
+pub fun ErrorCodeName(code: I32) -> String {
+	match code {
+		-1 => "ERR_LIBRARY_NOT_FOUND"
+		-2 => "ERR_SYMBOL_NOT_FOUND"
+		-3 => "ERR_INVALID_HANDLE"
+		-4 => "ERR_INVALID_ARGUMENT"
+		-5 => "ERR_AL_ERROR"
+		-6 => "ERR_ALC_ERROR"
+		-7 => "ERR_OPERATION_FAILED"
+		_ => "ERR_UNKNOWN"
+	}
+}
+
+/// Returns the symbolic name for a native OpenAL `ALenum` error code.
+pub fun AlErrorName(alCode: ALenum) -> String {
+	if alCode == AL_NO_ERROR { return "AL_NO_ERROR" }
+	if alCode == AL_INVALID_NAME { return "AL_INVALID_NAME" }
+	if alCode == AL_INVALID_ENUM { return "AL_INVALID_ENUM" }
+	if alCode == AL_INVALID_VALUE { return "AL_INVALID_VALUE" }
+	if alCode == AL_INVALID_OPERATION { return "AL_INVALID_OPERATION" }
+	if alCode == AL_OUT_OF_MEMORY { return "AL_OUT_OF_MEMORY" }
+	"AL_UNKNOWN_ERROR"
+}
+
+/// Returns the symbolic name for a native OpenAL `ALCenum` error code.
+pub fun AlcErrorName(alcCode: ALCenum) -> String {
+	if alcCode == ALC_NO_ERROR { return "ALC_NO_ERROR" }
+	if alcCode == ALC_INVALID_DEVICE { return "ALC_INVALID_DEVICE" }
+	if alcCode == ALC_INVALID_CONTEXT { return "ALC_INVALID_CONTEXT" }
+	if alcCode == ALC_INVALID_ENUM { return "ALC_INVALID_ENUM" }
+	if alcCode == ALC_INVALID_VALUE { return "ALC_INVALID_VALUE" }
+	if alcCode == ALC_OUT_OF_MEMORY { return "ALC_OUT_OF_MEMORY" }
+	"ALC_UNKNOWN_ERROR"
+}
+
+/// Structured error returned by OpenAL device, context, buffer, source, and loader operations.
+pub struct OpenAlError {
+	pub code: I32
+	pub alCode: I32
+	pub message: String
+}
+
+def OpenAlError {
+	/// Creates a binding error with an explicit error code and diagnostic message.
+	pub fun New(code: I32, message: String) -> OpenAlError {
+		OpenAlError{ code: code; alCode: 0; message: message }
+	}
+
+	/// Wraps a dynamic loader `LoadError` into an `OpenAlError`.
+
+	pub fun FromLoadError(err: LoadError) -> OpenAlError {
+		OpenAlError{ code: err.code; alCode: 0; message: err.message }
+	}
+
+	/// Wraps a native `alGetError()` code with an operation context string.
+
+	pub fun FromAlError(alCode: ALenum, context: String) -> OpenAlError {
+		let sym = AlErrorName(alCode)
+		let msg = if context == "" { sym } else { context + ": " + sym }
+		OpenAlError{ code: ERR_AL_ERROR; alCode: alCode; message: msg }
+	}
+
+	/// Wraps a native `alcGetError()` code with an operation context string.
+
+	pub fun FromAlcError(alcCode: ALCenum, context: String) -> OpenAlError {
+		let sym = AlcErrorName(alcCode)
+		let msg = if context == "" { sym } else { context + ": " + sym }
+		OpenAlError{ code: ERR_ALC_ERROR; alCode: alcCode; message: msg }
+	}
+
+	/// Returns `true` if the OpenAL shared library could not be loaded.
+
+	pub fun IsLibraryMissing(self) -> Bool {
+		self.code == ERR_LIBRARY_NOT_FOUND
+	}
+
+	/// Returns `true` if the operation targeted a closed or destroyed handle.
+
+	pub fun IsInvalidHandle(self) -> Bool {
+		self.code == ERR_INVALID_HANDLE
+	}
+
+	/// Returns `true` if an invalid argument was supplied before calling native OpenAL.
+
+	pub fun IsInvalidArgument(self) -> Bool {
+		self.code == ERR_INVALID_ARGUMENT
+	}
+
+	/// Returns `true` if the error originated from `alGetError()`.
+
+	pub fun IsAlError(self) -> Bool {
+		self.code == ERR_AL_ERROR
+	}
+
+	/// Returns `true` if the error originated from `alcGetError()`.
+
+	pub fun IsAlcError(self) -> Bool {
+		self.code == ERR_ALC_ERROR
+	}
+
+	/// Formats the error as a readable diagnostic string.
+
+	pub fun ToString(self) -> String {
+		let name = ErrorCodeName(self.code)
+		if self.alCode != 0 {
+			return name + "(" + I64ToString(self.code as I64) + ", al=" + I64ToString(self.alCode as I64) + "): " + self.message
+		}
+		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+	}
+}
+
+/// Checks `alGetError()` on `api` and returns `.Err(OpenAlError)` if an error occurred.
+pub fun CheckAlError(api: ^Api, context: String) -> Unit ! OpenAlError {
+	let err = api.alGetError()
+	if err != AL_NO_ERROR { return .Err(OpenAlError.FromAlError(err, context)) }
+	.Ok(.())
+}
+
+/// Checks `alcGetError(device)` on `api` and returns `.Err(OpenAlError)` if an error occurred.
+pub fun CheckAlcError(api: ^Api, device: ?*ALCdevice, context: String) -> Unit ! OpenAlError {
+	let err = api.alcGetError(device)
+	if err != ALC_NO_ERROR { return .Err(OpenAlError.FromAlcError(err, context)) }
+	.Ok(.())
+}
+
+// --- 3D Spatial Audio Value Types & Enums ---
+
+/// 3D vector for positions, velocities, and directions in OpenAL's right-handed coordinate system.
+pub struct Vec3 {
+	pub x: F32
+	pub y: F32
+	pub z: F32
+}
+
+def Vec3 {
+	/// Creates a 3D vector `(x, y, z)`.
+	pub fun New(x: F32, y: F32, z: F32) -> Vec3 {
+		Vec3{ x: x; y: y; z: z }
+	}
+
+	/// Returns the zero vector `(0, 0, 0)`.
+
+	pub fun Zero() -> Vec3 {
+		Vec3{ x: 0.0; y: 0.0; z: 0.0 }
+	}
+
+	/// Returns OpenAL's default forward direction `(0, 0, -1)`.
+
+	pub fun Forward() -> Vec3 {
+		Vec3{ x: 0.0; y: 0.0; z: -1.0 }
+	}
+
+	/// Returns OpenAL's default up direction `(0, 1, 0)`.
+
+	pub fun Up() -> Vec3 {
+		Vec3{ x: 0.0; y: 1.0; z: 0.0 }
+	}
+
+	/// Compares two vectors for exact component equality.
+
+	pub fun Equals(self, other: Vec3) -> Bool {
+		self.x == other.x && self.y == other.y && self.z == other.z
+	}
+}
+
+/// Listener orientation composed of a forward (`at`) vector and an `up` vector.
+pub struct Orientation {
+	pub at: Vec3
+	pub up: Vec3
+}
+
+def Orientation {
+	/// Creates an orientation from forward (`at`) and `up` vectors.
+	pub fun New(at: Vec3, up: Vec3) -> Orientation {
+		Orientation{ at: at; up: up }
+	}
+
+	/// Returns OpenAL's default listener orientation: `at = (0, 0, -1)`, `up = (0, 1, 0)`.
+
+	pub fun Default() -> Orientation {
+		Orientation{ at: Vec3.Forward(); up: Vec3.Up() }
+	}
+
+	/// Packs the orientation into the 6-float array expected by `AL_ORIENTATION`.
+
+	pub fun ToArray(self) -> List[F32] {
+		let out: List[F32] = []
+		out.Push(self.at.x)
+		out.Push(self.at.y)
+		out.Push(self.at.z)
+		out.Push(self.up.x)
+		out.Push(self.up.y)
+		out.Push(self.up.z)
+		out
+	}
+
+	/// Compares two orientations for exact equality.
+
+	pub fun Equals(self, other: Orientation) -> Bool {
+		self.at.Equals(other.at) && self.up.Equals(other.up)
+	}
+}
+
+/// Standard OpenAL 1.1 PCM audio buffer formats.
+pub enum BufferFormat {
+	Mono8
+	Mono16
+	Stereo8
+	Stereo16
+}
+
+def BufferFormat {
+	/// Converts the format to its native OpenAL `ALenum` constant.
+	pub fun ToRaw(self) -> ALenum {
+		match self {
+			.Mono8 => AL_FORMAT_MONO8
+			.Mono16 => AL_FORMAT_MONO16
+			.Stereo8 => AL_FORMAT_STEREO8
+			.Stereo16 => AL_FORMAT_STEREO16
+		}
+	}
+
+	/// Converts a native OpenAL `ALenum` constant to a `BufferFormat`.
+
+	pub fun FromRaw(raw: ALenum) -> ?BufferFormat {
+		if raw == AL_FORMAT_MONO8 { return .Some(.Mono8) }
+		if raw == AL_FORMAT_MONO16 { return .Some(.Mono16) }
+		if raw == AL_FORMAT_STEREO8 { return .Some(.Stereo8) }
+		if raw == AL_FORMAT_STEREO16 { return .Some(.Stereo16) }
+		.None
+	}
+
+	/// Returns the number of audio channels (1 for mono, 2 for stereo).
+
+	pub fun Channels(self) -> I32 {
+		match self {
+			.Mono8 => 1
+			.Mono16 => 1
+			.Stereo8 => 2
+			.Stereo16 => 2
+		}
+	}
+
+	/// Returns the number of bytes per single-channel sample (1 for 8-bit, 2 for 16-bit).
+
+	pub fun BytesPerSample(self) -> I32 {
+		match self {
+			.Mono8 => 1
+			.Mono16 => 2
+			.Stereo8 => 1
+			.Stereo16 => 2
+		}
+	}
+
+	/// Returns the byte stride of one audio frame (`Channels() * BytesPerSample()`).
+
+	pub fun FrameBytes(self) -> I32 {
+		self.Channels() * self.BytesPerSample()
+	}
+
+	/// Returns a readable name for the buffer format.
+
+	pub fun Name(self) -> String {
+		match self {
+			.Mono8 => "Mono8"
+			.Mono16 => "Mono16"
+			.Stereo8 => "Stereo8"
+			.Stereo16 => "Stereo16"
+		}
+	}
+}
+
+/// Playback state of an OpenAL `Source`.
+pub enum SourceState {
+	Initial
+	Playing
+	Paused
+	Stopped
+}
+
+def SourceState {
+	/// Converts the state to its native OpenAL `ALenum` constant.
+	pub fun ToRaw(self) -> ALenum {
+		match self {
+			.Initial => AL_INITIAL
+			.Playing => AL_PLAYING
+			.Paused => AL_PAUSED
+			.Stopped => AL_STOPPED
+		}
+	}
+
+	/// Converts a native OpenAL `ALenum` constant to a `SourceState`.
+
+	pub fun FromRaw(raw: ALenum) -> ?SourceState {
+		if raw == AL_INITIAL { return .Some(.Initial) }
+		if raw == AL_PLAYING { return .Some(.Playing) }
+		if raw == AL_PAUSED { return .Some(.Paused) }
+		if raw == AL_STOPPED { return .Some(.Stopped) }
+		.None
+	}
+
+	/// Returns `true` if the source is currently playing.
+
+	pub fun IsPlaying(self) -> Bool {
+		match self {
+			.Playing => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if the source is paused.
+
+	pub fun IsPaused(self) -> Bool {
+		match self {
+			.Paused => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if the source is stopped.
+
+	pub fun IsStopped(self) -> Bool {
+		match self {
+			.Stopped => true
+			_ => false
+		}
+	}
+
+	/// Returns a readable name for the source state.
+
+	pub fun Name(self) -> String {
+		match self {
+			.Initial => "Initial"
+			.Playing => "Playing"
+			.Paused => "Paused"
+			.Stopped => "Stopped"
+		}
+	}
+}
+
+/// Distance attenuation models for 3D spatial audio.
+pub enum DistanceModel {
+	None
+	InverseDistance
+	InverseDistanceClamped
+	LinearDistance
+	LinearDistanceClamped
+	ExponentDistance
+	ExponentDistanceClamped
+}
+
+def DistanceModel {
+	/// Converts the distance model to its native OpenAL `ALenum` constant.
+	pub fun ToRaw(self) -> ALenum {
+		match self {
+			.None => AL_NONE
+			.InverseDistance => AL_INVERSE_DISTANCE
+			.InverseDistanceClamped => AL_INVERSE_DISTANCE_CLAMPED
+			.LinearDistance => AL_LINEAR_DISTANCE
+			.LinearDistanceClamped => AL_LINEAR_DISTANCE_CLAMPED
+			.ExponentDistance => AL_EXPONENT_DISTANCE
+			.ExponentDistanceClamped => AL_EXPONENT_DISTANCE_CLAMPED
+		}
+	}
+
+	/// Converts a native OpenAL `ALenum` constant to a `DistanceModel`.
+
+	pub fun FromRaw(raw: ALenum) -> ?DistanceModel {
+		if raw == AL_NONE { return .Some(.None) }
+		if raw == AL_INVERSE_DISTANCE { return .Some(.InverseDistance) }
+		if raw == AL_INVERSE_DISTANCE_CLAMPED { return .Some(.InverseDistanceClamped) }
+		if raw == AL_LINEAR_DISTANCE { return .Some(.LinearDistance) }
+		if raw == AL_LINEAR_DISTANCE_CLAMPED { return .Some(.LinearDistanceClamped) }
+		if raw == AL_EXPONENT_DISTANCE { return .Some(.ExponentDistance) }
+		if raw == AL_EXPONENT_DISTANCE_CLAMPED {
+			return .Some(.ExponentDistanceClamped)
+		}
+		.None
+	}
+
+	/// Returns a readable name for the distance model.
+
+	pub fun Name(self) -> String {
+		match self {
+			.None => "None"
+			.InverseDistance => "InverseDistance"
+			.InverseDistanceClamped => "InverseDistanceClamped"
+			.LinearDistance => "LinearDistance"
+			.LinearDistanceClamped => "LinearDistanceClamped"
+			.ExponentDistance => "ExponentDistance"
+			.ExponentDistanceClamped => "ExponentDistanceClamped"
+		}
+	}
+}
+
+/// OpenAL ALC specification version (`major.minor`).
+pub struct AlcVersion {
+	pub major: I32
+	pub minor: I32
+}
+
+def AlcVersion {
+	/// Creates an `AlcVersion(major, minor)`.
+	pub fun New(major: I32, minor: I32) -> AlcVersion {
+		AlcVersion{ major: major; minor: minor }
+	}
+
+	/// Formats the version as `"major.minor"`.
+
+	pub fun ToString(self) -> String {
+		I64ToString(self.major as I64) + "." + I64ToString(self.minor as I64)
+	}
+}
+
+/// Optional attributes passed to `alcCreateContext`.
+///
+/// A value of `0` leaves that attribute at OpenAL's implementation default.
+pub struct ContextAttributes {
+	pub frequency: I32
+	pub refresh: I32
+	pub sync: Bool
+	pub monoSources: I32
+	pub stereoSources: I32
+}
+
+def ContextAttributes {
+	/// Returns default context attributes (all unset, delegating to OpenAL defaults).
+	pub fun Default() -> ContextAttributes {
+		ContextAttributes{
+			frequency: 0
+			refresh: 0
+			sync: false
+			monoSources: 0
+			stereoSources: 0
+		}
+	}
+
+	/// Validates attribute values before passing them to `alcCreateContext`.
+
+	pub fun Validate(self) -> Unit ! OpenAlError {
+		if self.frequency < 0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "context frequency cannot be negative"))
+		}
+		if self.refresh < 0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "context refresh rate cannot be negative"))
+		}
+		if self.monoSources < 0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "context monoSources cannot be negative"))
+		}
+		if self.stereoSources < 0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "context stereoSources cannot be negative"))
+		}
+		.Ok(.())
+	}
+
+	/// Serializes attributes into a zero-terminated `ALCint` key/value list.
+
+	pub fun ToRawAttrList(self) -> List[ALCint] {
+		let attrs: List[ALCint] = []
+		if self.frequency > 0 {
+			attrs.Push(ALC_FREQUENCY)
+			attrs.Push(self.frequency)
+		}
+		if self.refresh > 0 {
+			attrs.Push(ALC_REFRESH)
+			attrs.Push(self.refresh)
+		}
+		if self.sync {
+			attrs.Push(ALC_SYNC)
+			attrs.Push(ALC_TRUE)
+		}
+		if self.monoSources > 0 {
+			attrs.Push(ALC_MONO_SOURCES)
+			attrs.Push(self.monoSources)
+		}
+		if self.stereoSources > 0 {
+			attrs.Push(ALC_STEREO_SOURCES)
+			attrs.Push(self.stereoSources)
+		}
+		attrs.Push(0)
+		attrs
+	}
+}
+
+// --- Internal Helpers ---
+
+fun LoadOpenAlApi(libPath: String) -> ^Api ! OpenAlError {
+	match LoadApi(libPath) {
+		.Ok(api) => .Ok(api)
+		.Err(err) => .Err(OpenAlError.FromLoadError(err))
+	}
+}
+
+/// Parses an OpenAL double-null-terminated C string list (e.g. `ALC_DEVICE_SPECIFIER`).
+pub fun ParseDoubleNullStrings(ptr: ?*U8) -> List[String] {
+	let out: List[String] = []
+	let base = match ptr {
+		.Some(p) => p
+		.None => return out
+	}
+	var offset: I64 = 0
+	for {
+		let first = unsafe base[offset]
+		if first == 0 { break }
+		let startAddr = base as USize + offset as USize
+		let item = unsafe ffi.StringFromC(startAddr as *U8)
+		out.Push(item)
+		offset += item.Len() + 1
+	}
+	out
+}
+
+fun ValidateNonNegative(name: String, val: F32) -> Unit ! OpenAlError {
+	if val < 0.0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, name + " cannot be negative"))
+	}
+	.Ok(.())
+}
+
+fun ValidatePositive(name: String, val: F32) -> Unit ! OpenAlError {
+	if val <= 0.0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, name + " must be greater than zero"))
+	}
+	.Ok(.())
+}
+
+fun ValidateAngle(name: String, degrees: F32) -> Unit ! OpenAlError {
+	if degrees < 0.0 || degrees > 360.0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, name + " must be in [0, 360]"))
+	}
+	.Ok(.())
+}
+
+fun ValidateBufferUpload(format: BufferFormat, byteLen: I64, sampleRate: I32) -> Unit ! OpenAlError {
+	if sampleRate <= 0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "sampleRate must be greater than zero"))
+	}
+	if byteLen < 0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer length cannot be negative"))
+	}
+	let frameBytes = format.FrameBytes() as I64
+	if byteLen % frameBytes != 0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer byte length must be a multiple of frame size"))
+	}
+	.Ok(.())
+}
+
+// --- Top-Level Device Discovery & Opening ---
+
+/// Returns the name of the default OpenAL playback device.
+pub fun DefaultDeviceName() -> String ! OpenAlError {
+	let api = try LoadOpenAlApi("")
+	let raw: ?*ALCchar = match api.alcGetString(.None, ALC_DEFAULT_ALL_DEVICES_SPECIFIER) {
+		.Some(p) => .Some(p)
+		.None => api.alcGetString(.None, ALC_DEFAULT_DEVICE_SPECIFIER)
+	}
+	match raw {
+		.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+		.None => .Ok("")
+	}
+}
+
+/// Enumerates available OpenAL playback devices.
+pub fun ListDevices() -> List[String] ! OpenAlError {
+	let api = try LoadOpenAlApi("")
+	let raw: ?*ALCchar = match api.alcGetString(.None, ALC_ALL_DEVICES_SPECIFIER) {
+		.Some(p) => .Some(p)
+		.None => api.alcGetString(.None, ALC_DEVICE_SPECIFIER)
+	}
+	.Ok(ParseDoubleNullStrings(raw))
+}
+
+/// Opens the default OpenAL playback device using the default library resolution order.
+pub fun OpenDefaultDevice() -> Device ! OpenAlError {
+	OpenDeviceFrom("", "")
+}
+
+/// Opens the named OpenAL playback device (or the default device if `name` is `""`).
+pub fun OpenDevice(name: String) -> Device ! OpenAlError {
+	OpenDeviceFrom("", name)
+}
+
+/// Opens an OpenAL playback device using an explicit shared library path `libPath`.
+pub fun OpenDeviceFrom(libPath: String, name: String) -> Device ! OpenAlError {
+	let api = try LoadOpenAlApi(libPath)
+	var rawDev: ?*ALCdevice = .None
+	if name == "" {
+		rawDev = api.alcOpenDevice(.None)
+	} else {
+		let cname = unsafe ffi.ToCString(name)
+		defer {
+			unsafe ffi.Free(cname as *ffi.CVoid)
+		}
+		rawDev = api.alcOpenDevice(.Some(cname))
+	}
+	match rawDev {
+		.Some(ptr) => .Ok(Device{ state: box DeviceState{ api: api; ptr: .Some(ptr) } })
+		.None => .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alcOpenDevice failed"))
+	}
+}
+
+// --- Device ---
+
+struct DeviceState {
+	api: ^Api
+	ptr: ?*ALCdevice
+}
+
+/// Managed OpenAL playback device (`ALCdevice*`).
+///
+/// Use with `defer device.Close()` for deterministic cleanup.
+pub struct Device {
+	state: ^DeviceState
+}
+
+def Device {
+	/// Closes the underlying `ALCdevice` (idempotent; safe to call from `defer`).
+	pub fun Close(self) {
+		if let .Some(ptr) = self.state.ptr {
+			_ = self.state.api.alcCloseDevice(.Some(ptr))
+			self.state.ptr = .None
+		}
+	}
+
+	/// Returns `true` if the device is currently open.
+
+	pub fun IsValid(self) -> Bool {
+		match self.state.ptr {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Returns the raw `ALCdevice` pointer, or `.None` if closed.
+
+	pub fun RawPtr(self) -> ?*ALCdevice {
+		self.state.ptr
+	}
+
+	/// Returns the device specifier string.
+
+	pub fun Name(self) -> String ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		let raw: ?*ALCchar = match self.state.api.alcGetString(.Some(ptr), ALC_ALL_DEVICES_SPECIFIER) {
+			.Some(s) => .Some(s)
+			.None => self.state.api.alcGetString(.Some(ptr), ALC_DEVICE_SPECIFIER)
+		}
+		match raw {
+			.Some(s) => .Ok(unsafe ffi.StringFromC(s))
+			.None => .Ok("")
+		}
+	}
+
+	/// Queries the OpenAL ALC specification version supported by this device.
+
+	pub fun Version(self) -> AlcVersion ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		var major: ALCint = 0
+		var minor: ALCint = 0
+		self.state.api.alcGetIntegerv(.Some(ptr), ALC_MAJOR_VERSION, 1, .Some(unsafe &major))
+		self.state.api.alcGetIntegerv(.Some(ptr), ALC_MINOR_VERSION, 1, .Some(unsafe &minor))
+		try CheckAlcError(self.state.api, .Some(ptr), "alcGetIntegerv(ALC_VERSION)")
+		.Ok(AlcVersion.New(major, minor))
+	}
+
+	/// Returns `true` if the named ALC extension is supported on this device.
+
+	pub fun IsExtensionPresent(self, extName: String) -> Bool ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		let cext = unsafe ffi.ToCString(extName)
+		defer {
+			unsafe ffi.Free(cext as *ffi.CVoid)
+		}
+		let res = self.state.api.alcIsExtensionPresent(.Some(ptr), .Some(cext))
+		try CheckAlcError(self.state.api, .Some(ptr), "alcIsExtensionPresent")
+		.Ok(res != 0)
+	}
+
+	/// Checks `alcGetError()` on this device.
+
+	pub fun CheckError(self, context: String) -> Unit ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		CheckAlcError(self.state.api, .Some(ptr), context)
+	}
+
+	/// Creates a new OpenAL context on this device with default attributes.
+
+	pub fun CreateContext(self) -> Context ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		match self.state.api.alcCreateContext(.Some(ptr), .None) {
+			.Some(ctxPtr) => .Ok(Context{
+				state: box ContextState{ api: self.state.api; device: ptr; ptr: .Some(ctxPtr) }
+			})
+			.None => {
+				try CheckAlcError(self.state.api, .Some(ptr), "alcCreateContext")
+				.Err(OpenAlError.New(ERR_OPERATION_FAILED, "alcCreateContext returned null"))
+			}
+		}
+	}
+
+	/// Creates a new OpenAL context on this device with explicit `ContextAttributes`.
+
+	pub fun CreateContextWithAttributes(self, attrs: ContextAttributes) -> Context ! OpenAlError {
+		try attrs.Validate()
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
+		}
+		let rawAttrs = attrs.ToRawAttrList()
+		var created: ?*ALCcontext = .None
+		fixed (rawAttrs) {
+			created = self.state.api.alcCreateContext(.Some(ptr), .Some(unsafe rawAttrs.AsPtr()))
+		}
+		match created {
+			.Some(ctxPtr) => .Ok(Context{
+				state: box ContextState{ api: self.state.api; device: ptr; ptr: .Some(ctxPtr) }
+			})
+			.None => {
+				try CheckAlcError(self.state.api, .Some(ptr), "alcCreateContext")
+				.Err(OpenAlError.New(ERR_OPERATION_FAILED, "alcCreateContext returned null"))
+			}
+		}
+	}
+}
+
+// --- Context & Listener (3D Spatial Audio) ---
+
+struct ContextState {
+	api: ^Api
+	device: *ALCdevice
+	ptr: ?*ALCcontext
+}
+
+/// Managed OpenAL context (`ALCcontext*`).
+///
+/// Use with `defer ctx.Destroy()` for deterministic cleanup.
+pub struct Context {
+	state: ^ContextState
+}
+
+def Context {
+	/// Destroys the underlying `ALCcontext` (idempotent; safe to call from `defer`).
+	///
+	/// If this context is currently active, it is detached via `alcMakeContextCurrent(NULL)` first.
+	pub fun Destroy(self) {
+		if let .Some(ptr) = self.state.ptr {
+			if let .Some(cur) = self.state.api.alcGetCurrentContext() {
+				if cur as USize == ptr as USize {
+					_ = self.state.api.alcMakeContextCurrent(.None)
+				}
+			}
+			self.state.api.alcDestroyContext(.Some(ptr))
+			self.state.ptr = .None
+		}
+	}
+
+	/// Alias for `Destroy()`.
+
+	pub fun Close(self) {
+		self.Destroy()
+	}
+
+	/// Returns `true` if the context has not been destroyed.
+
+	pub fun IsValid(self) -> Bool {
+		match self.state.ptr {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Returns the raw `ALCcontext` pointer, or `.None` if destroyed.
+
+	pub fun RawPtr(self) -> ?*ALCcontext {
+		self.state.ptr
+	}
+
+	/// Makes this context the current OpenAL context for subsequent AL calls.
+
+	pub fun MakeCurrent(self) -> Unit ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let ok = self.state.api.alcMakeContextCurrent(.Some(ptr))
+		if ok == 0 {
+			try CheckAlcError(self.state.api, .Some(self.state.device), "alcMakeContextCurrent")
+			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alcMakeContextCurrent failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Detaches any current OpenAL context.
+
+	pub fun ClearCurrent(self) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let ok = self.state.api.alcMakeContextCurrent(.None)
+		if ok == 0 {
+			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alcMakeContextCurrent(NULL) failed"))
+		}
+		.Ok(.())
+	}
+
+	/// Resumes processing on this context.
+
+	pub fun Process(self) -> Unit ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alcProcessContext(.Some(ptr))
+		CheckAlcError(self.state.api, .Some(self.state.device), "alcProcessContext")
+	}
+
+	/// Suspends processing on this context.
+
+	pub fun Suspend(self) -> Unit ! OpenAlError {
+		let ptr = match self.state.ptr {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alcSuspendContext(.Some(ptr))
+		CheckAlcError(self.state.api, .Some(self.state.device), "alcSuspendContext")
+	}
+
+	/// Checks `alGetError()` on the active context.
+
+	pub fun CheckError(self, context: String) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		CheckAlError(self.state.api, context)
+	}
+
+	/// Queries an OpenAL implementation info string (`AL_VENDOR`, `AL_VERSION`, `AL_RENDERER`, `AL_EXTENSIONS`).
+
+	fun QueryString(self, param: ALenum, label: String) -> String ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let raw = self.state.api.alGetString(param)
+		try CheckAlError(self.state.api, label)
+		match raw {
+			.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+			.None => .Ok("")
+		}
+	}
+
+	/// Returns the OpenAL vendor string (`AL_VENDOR`).
+
+	pub fun Vendor(self) -> String ! OpenAlError {
+		self.QueryString(AL_VENDOR, "alGetString(AL_VENDOR)")
+	}
+
+	/// Returns the OpenAL version string (`AL_VERSION`).
+
+	pub fun VersionString(self) -> String ! OpenAlError {
+		self.QueryString(AL_VERSION, "alGetString(AL_VERSION)")
+	}
+
+	/// Returns the OpenAL renderer string (`AL_RENDERER`).
+
+	pub fun Renderer(self) -> String ! OpenAlError {
+		self.QueryString(AL_RENDERER, "alGetString(AL_RENDERER)")
+	}
+
+	/// Returns the space-separated OpenAL extensions string (`AL_EXTENSIONS`).
+
+	pub fun Extensions(self) -> String ! OpenAlError {
+		self.QueryString(AL_EXTENSIONS, "alGetString(AL_EXTENSIONS)")
+	}
+
+	// --- Global 3D Attenuation & Doppler ---
+
+	/// Sets the global distance attenuation model (`alDistanceModel`).
+
+	pub fun SetDistanceModel(self, model: DistanceModel) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alDistanceModel(model.ToRaw())
+		CheckAlError(self.state.api, "alDistanceModel")
+	}
+
+	/// Returns the current global distance attenuation model.
+
+	pub fun GetDistanceModel(self) -> DistanceModel ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let raw = self.state.api.alGetInteger(AL_DISTANCE_MODEL)
+		try CheckAlError(self.state.api, "alGetInteger(AL_DISTANCE_MODEL)")
+		match DistanceModel.FromRaw(raw) {
+			.Some(m) => .Ok(m)
+			.None => .Err(OpenAlError.New(ERR_OPERATION_FAILED, "unknown AL_DISTANCE_MODEL value"))
+		}
+	}
+
+	/// Sets the Doppler effect scale factor (default `1.0`, `0.0` disables Doppler).
+
+	pub fun SetDopplerFactor(self, factor: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("dopplerFactor", factor)
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alDopplerFactor(factor)
+		CheckAlError(self.state.api, "alDopplerFactor")
+	}
+
+	/// Sets the speed of sound used in Doppler calculations (default `343.3` m/s).
+
+	pub fun SetSpeedOfSound(self, speed: F32) -> Unit ! OpenAlError {
+		try ValidatePositive("speedOfSound", speed)
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alSpeedOfSound(speed)
+		CheckAlError(self.state.api, "alSpeedOfSound")
+	}
+
+	// --- 3D Listener Properties ---
+
+	/// Sets the 3D listener position (`AL_POSITION`).
+
+	pub fun SetListenerPosition(self, pos: Vec3) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alListener3f(AL_POSITION, pos.x, pos.y, pos.z)
+		CheckAlError(self.state.api, "alListener3f(AL_POSITION)")
+	}
+
+	/// Gets the 3D listener position (`AL_POSITION`).
+
+	pub fun GetListenerPosition(self) -> Vec3 ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		var x: ALfloat = 0.0
+		var y: ALfloat = 0.0
+		var z: ALfloat = 0.0
+		self.state.api.alGetListener3f(AL_POSITION, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
+		try CheckAlError(self.state.api, "alGetListener3f(AL_POSITION)")
+		.Ok(Vec3.New(x, y, z))
+	}
+
+	/// Sets the 3D listener velocity (`AL_VELOCITY`).
+
+	pub fun SetListenerVelocity(self, vel: Vec3) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alListener3f(AL_VELOCITY, vel.x, vel.y, vel.z)
+		CheckAlError(self.state.api, "alListener3f(AL_VELOCITY)")
+	}
+
+	/// Gets the 3D listener velocity (`AL_VELOCITY`).
+
+	pub fun GetListenerVelocity(self) -> Vec3 ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		var x: ALfloat = 0.0
+		var y: ALfloat = 0.0
+		var z: ALfloat = 0.0
+		self.state.api.alGetListener3f(AL_VELOCITY, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
+		try CheckAlError(self.state.api, "alGetListener3f(AL_VELOCITY)")
+		.Ok(Vec3.New(x, y, z))
+	}
+
+	/// Sets the 3D listener orientation (`AL_ORIENTATION`: `at` + `up`).
+
+	pub fun SetListenerOrientation(self, orient: Orientation) -> Unit ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let vals = orient.ToArray()
+		fixed (vals) {
+			self.state.api.alListenerfv(AL_ORIENTATION, .Some(unsafe vals.AsPtr()))
+		}
+		CheckAlError(self.state.api, "alListenerfv(AL_ORIENTATION)")
+	}
+
+	/// Gets the 3D listener orientation (`AL_ORIENTATION`).
+
+	pub fun GetListenerOrientation(self) -> Orientation ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		let vals: List[ALfloat] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+		fixed (vals) {
+			self.state.api.alGetListenerfv(AL_ORIENTATION, .Some(unsafe vals.AsPtr()))
+		}
+		try CheckAlError(self.state.api, "alGetListenerfv(AL_ORIENTATION)")
+		.Ok(Orientation.New(Vec3.New(vals[0], vals[1], vals[2]), Vec3.New(vals[3], vals[4], vals[5])))
+	}
+
+	/// Sets the master listener gain (`AL_GAIN`, must be `>= 0.0`).
+
+	pub fun SetListenerGain(self, gain: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("listenerGain", gain)
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		self.state.api.alListenerf(AL_GAIN, gain)
+		CheckAlError(self.state.api, "alListenerf(AL_GAIN)")
+	}
+
+	/// Gets the master listener gain (`AL_GAIN`).
+
+	pub fun GetListenerGain(self) -> F32 ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		var gain: ALfloat = 0.0
+		self.state.api.alGetListenerf(AL_GAIN, .Some(unsafe &gain))
+		try CheckAlError(self.state.api, "alGetListenerf(AL_GAIN)")
+		.Ok(gain)
+	}
+
+	// --- Buffer & Source Factories ---
+
+	/// Allocates a new OpenAL `Buffer` (`alGenBuffers`).
+
+	pub fun CreateBuffer(self) -> Buffer ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		var id: ALuint = 0
+		self.state.api.alGenBuffers(1, .Some(unsafe &id))
+		try CheckAlError(self.state.api, "alGenBuffers")
+		if id == 0 {
+			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alGenBuffers returned id 0"))
+		}
+		.Ok(Buffer{ state: box BufferState{ api: self.state.api; id: id; valid: true } })
+	}
+
+	/// Allocates a new OpenAL `Source` (`alGenSources`).
+
+	pub fun CreateSource(self) -> Source ! OpenAlError {
+		if !self.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
+		}
+		var id: ALuint = 0
+		self.state.api.alGenSources(1, .Some(unsafe &id))
+		try CheckAlError(self.state.api, "alGenSources")
+		if id == 0 {
+			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alGenSources returned id 0"))
+		}
+		.Ok(Source{
+			state: box SourceStateData{ api: self.state.api; id: id; valid: true }
+		})
+	}
+}
+
+// --- Buffer ---
+
+struct BufferState {
+	api: ^Api
+	id: ALuint
+	valid: Bool
+}
+
+/// Managed OpenAL audio data buffer (`ALuint`).
+///
+/// Use with `defer buf.Destroy()` for deterministic cleanup.
+pub struct Buffer {
+	state: ^BufferState
+}
+
+def Buffer {
+	/// Deletes the underlying OpenAL buffer (idempotent; safe to call from `defer`).
+	pub fun Destroy(self) {
+		if self.state.valid {
+			var id = self.state.id
+			self.state.api.alDeleteBuffers(1, .Some(unsafe &id))
+			self.state.valid = false
+			self.state.id = 0
+		}
+	}
+
+	/// Alias for `Destroy()`.
+
+	pub fun Close(self) {
+		self.Destroy()
+	}
+
+	/// Returns `true` if the buffer has not been destroyed.
+
+	pub fun IsValid(self) -> Bool {
+		self.state.valid
+	}
+
+	/// Returns the underlying OpenAL buffer ID (`0` if destroyed).
+
+	pub fun Id(self) -> ALuint {
+		self.state.id
+	}
+
+	/// Uploads raw PCM bytes into the buffer (`alBufferData`).
+
+	pub fun SetData(self, format: BufferFormat, data: List[U8], sampleRate: I32) -> Unit ! OpenAlError {
+		let byteLen = data.Len()
+		try ValidateBufferUpload(format, byteLen, sampleRate)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
+		}
+		if byteLen == 0 {
+			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
+		} else {
+			fixed (data) {
+				let ptr: ?*ALvoid = .Some((unsafe data.AsPtr()) as *ALvoid)
+				self.state.api.alBufferData(self.state.id, format.ToRaw(), ptr, byteLen as ALsizei, sampleRate)
+			}
+		}
+		CheckAlError(self.state.api, "alBufferData")
+	}
+
+	/// Uploads signed 16-bit PCM samples into the buffer (`Mono16` or `Stereo16`).
+
+	pub fun SetDataI16(self, format: BufferFormat, samples: List[I16], sampleRate: I32) -> Unit ! OpenAlError {
+		if format.BytesPerSample() != 2 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "SetDataI16 requires Mono16 or Stereo16 format"))
+		}
+		let byteLen = samples.Len() * 2
+		try ValidateBufferUpload(format, byteLen, sampleRate)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
+		}
+		if byteLen == 0 {
+			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
+		} else {
+			fixed (samples) {
+				let ptr: ?*ALvoid = .Some((unsafe samples.AsPtr()) as *ALvoid)
+				self.state.api.alBufferData(self.state.id, format.ToRaw(), ptr, byteLen as ALsizei, sampleRate)
+			}
+		}
+		CheckAlError(self.state.api, "alBufferData(I16)")
+	}
+
+	fun GetInt(self, param: ALenum, label: String) -> I32 ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
+		}
+		var val: ALint = 0
+		self.state.api.alGetBufferi(self.state.id, param, .Some(unsafe &val))
+		try CheckAlError(self.state.api, label)
+		.Ok(val)
+	}
+
+	/// Returns the sample frequency in Hz (`AL_FREQUENCY`).
+
+	pub fun Frequency(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_FREQUENCY, "alGetBufferi(AL_FREQUENCY)")
+	}
+
+	/// Returns the bit depth per sample (`AL_BITS`).
+
+	pub fun Bits(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_BITS, "alGetBufferi(AL_BITS)")
+	}
+
+	/// Returns the number of audio channels (`AL_CHANNELS`).
+
+	pub fun Channels(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_CHANNELS, "alGetBufferi(AL_CHANNELS)")
+	}
+
+	/// Returns the buffer size in bytes (`AL_SIZE`).
+
+	pub fun Size(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_SIZE, "alGetBufferi(AL_SIZE)")
+	}
+}
+
+// --- Source (3D Spatial Audio Playback) ---
+
+struct SourceStateData {
+	api: ^Api
+	id: ALuint
+	valid: Bool
+}
+
+/// Managed OpenAL 3D audio source (`ALuint`).
+///
+/// Use with `defer src.Destroy()` for deterministic cleanup.
+pub struct Source {
+	state: ^SourceStateData
+}
+
+def Source {
+	/// Deletes the underlying OpenAL source (idempotent; safe to call from `defer`).
+	pub fun Destroy(self) {
+		if self.state.valid {
+			var id = self.state.id
+			self.state.api.alDeleteSources(1, .Some(unsafe &id))
+			self.state.valid = false
+			self.state.id = 0
+		}
+	}
+
+	/// Alias for `Destroy()`.
+
+	pub fun Close(self) {
+		self.Destroy()
+	}
+
+	/// Returns `true` if the source has not been destroyed.
+
+	pub fun IsValid(self) -> Bool {
+		self.state.valid
+	}
+
+	/// Returns the underlying OpenAL source ID (`0` if destroyed).
+
+	pub fun Id(self) -> ALuint {
+		self.state.id
+	}
+
+	// --- Buffer Attachment & Streaming Queue ---
+
+	/// Attaches a static `Buffer` to this source (`AL_BUFFER`).
+
+	pub fun SetBuffer(self, buffer: Buffer) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		if !buffer.IsValid() {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
+		}
+		self.state.api.alSourcei(self.state.id, AL_BUFFER, buffer.Id() as ALint)
+		CheckAlError(self.state.api, "alSourcei(AL_BUFFER)")
+	}
+
+	/// Detaches any buffer attached to this source (`AL_BUFFER = 0`).
+
+	pub fun ClearBuffer(self) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcei(self.state.id, AL_BUFFER, 0)
+		CheckAlError(self.state.api, "alSourcei(AL_BUFFER=0)")
+	}
+
+	/// Queues buffers onto this source for streaming playback (`alSourceQueueBuffers`).
+
+	pub fun QueueBuffers(self, buffers: List[Buffer]) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		let count = buffers.Len()
+		if count == 0 { return .Ok(.()) }
+		let ids: List[ALuint] = []
+		var i: I64 = 0
+		for i < count {
+			let b = buffers[i]
+			if !b.IsValid() {
+				return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "queued buffer has been destroyed"))
+			}
+			ids.Push(b.Id())
+			i += 1
+		}
+		fixed (ids) {
+			self.state.api.alSourceQueueBuffers(self.state.id, count as ALsizei, .Some(unsafe ids.AsPtr()))
+		}
+		CheckAlError(self.state.api, "alSourceQueueBuffers")
+	}
+
+	/// Unqueues `count` processed buffer IDs from this source (`alSourceUnqueueBuffers`).
+
+	pub fun UnqueueBuffers(self, count: I32) -> List[ALuint] ! OpenAlError {
+		if count < 0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "unqueue count cannot be negative"))
+		}
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		let ids: List[ALuint] = []
+		if count == 0 { return .Ok(ids) }
+		var i: I32 = 0
+		for i < count {
+			ids.Push(0 as ALuint)
+			i += 1
+		}
+		fixed (ids) {
+			self.state.api.alSourceUnqueueBuffers(self.state.id, count as ALsizei, .Some(unsafe ids.AsPtr()))
+		}
+		try CheckAlError(self.state.api, "alSourceUnqueueBuffers")
+		.Ok(ids)
+	}
+
+	// --- Playback Transport ---
+
+	/// Starts or resumes playback (`alSourcePlay`).
+
+	pub fun Play(self) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcePlay(self.state.id)
+		CheckAlError(self.state.api, "alSourcePlay")
+	}
+
+	/// Pauses playback (`alSourcePause`).
+
+	pub fun Pause(self) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcePause(self.state.id)
+		CheckAlError(self.state.api, "alSourcePause")
+	}
+
+	/// Stops playback (`alSourceStop`).
+
+	pub fun Stop(self) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourceStop(self.state.id)
+		CheckAlError(self.state.api, "alSourceStop")
+	}
+
+	/// Rewinds playback to the initial state (`alSourceRewind`).
+
+	pub fun Rewind(self) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourceRewind(self.state.id)
+		CheckAlError(self.state.api, "alSourceRewind")
+	}
+
+	fun GetInt(self, param: ALenum, label: String) -> I32 ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		var val: ALint = 0
+		self.state.api.alGetSourcei(self.state.id, param, .Some(unsafe &val))
+		try CheckAlError(self.state.api, label)
+		.Ok(val)
+	}
+
+	fun GetFloat(self, param: ALenum, label: String) -> F32 ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		var val: ALfloat = 0.0
+		self.state.api.alGetSourcef(self.state.id, param, .Some(unsafe &val))
+		try CheckAlError(self.state.api, label)
+		.Ok(val)
+	}
+
+	fun GetVec3(self, param: ALenum, label: String) -> Vec3 ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		var x: ALfloat = 0.0
+		var y: ALfloat = 0.0
+		var z: ALfloat = 0.0
+		self.state.api.alGetSource3f(self.state.id, param, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
+		try CheckAlError(self.state.api, label)
+		.Ok(Vec3.New(x, y, z))
+	}
+
+	/// Queries the current playback state (`AL_SOURCE_STATE`).
+
+	pub fun State(self) -> SourceState ! OpenAlError {
+		let raw = try self.GetInt(AL_SOURCE_STATE, "alGetSourcei(AL_SOURCE_STATE)")
+		match SourceState.FromRaw(raw) {
+			.Some(s) => .Ok(s)
+			.None => .Err(OpenAlError.New(ERR_OPERATION_FAILED, "unknown AL_SOURCE_STATE value"))
+		}
+	}
+
+	/// Returns `true` if the source state is `SourceState.Playing`.
+
+	pub fun IsPlaying(self) -> Bool ! OpenAlError {
+		let st = try self.State()
+		.Ok(st.IsPlaying())
+	}
+
+	/// Returns the number of buffers currently queued (`AL_BUFFERS_QUEUED`).
+
+	pub fun BuffersQueued(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_BUFFERS_QUEUED, "alGetSourcei(AL_BUFFERS_QUEUED)")
+	}
+
+	/// Returns the number of queued buffers already processed (`AL_BUFFERS_PROCESSED`).
+
+	pub fun BuffersProcessed(self) -> I32 ! OpenAlError {
+		self.GetInt(AL_BUFFERS_PROCESSED, "alGetSourcei(AL_BUFFERS_PROCESSED)")
+	}
+
+	// --- 3D Spatial & Audio Parameters ---
+
+	/// Sets the 3D position of this source (`AL_POSITION`).
+
+	pub fun SetPosition(self, pos: Vec3) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSource3f(self.state.id, AL_POSITION, pos.x, pos.y, pos.z)
+		CheckAlError(self.state.api, "alSource3f(AL_POSITION)")
+	}
+
+	/// Gets the 3D position of this source (`AL_POSITION`).
+
+	pub fun GetPosition(self) -> Vec3 ! OpenAlError {
+		self.GetVec3(AL_POSITION, "alGetSource3f(AL_POSITION)")
+	}
+
+	/// Sets the 3D velocity of this source (`AL_VELOCITY`).
+
+	pub fun SetVelocity(self, vel: Vec3) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSource3f(self.state.id, AL_VELOCITY, vel.x, vel.y, vel.z)
+		CheckAlError(self.state.api, "alSource3f(AL_VELOCITY)")
+	}
+
+	/// Gets the 3D velocity of this source (`AL_VELOCITY`).
+
+	pub fun GetVelocity(self) -> Vec3 ! OpenAlError {
+		self.GetVec3(AL_VELOCITY, "alGetSource3f(AL_VELOCITY)")
+	}
+
+	/// Sets the 3D emission direction of this source (`AL_DIRECTION`).
+
+	pub fun SetDirection(self, dir: Vec3) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSource3f(self.state.id, AL_DIRECTION, dir.x, dir.y, dir.z)
+		CheckAlError(self.state.api, "alSource3f(AL_DIRECTION)")
+	}
+
+	/// Gets the 3D emission direction of this source (`AL_DIRECTION`).
+
+	pub fun GetDirection(self) -> Vec3 ! OpenAlError {
+		self.GetVec3(AL_DIRECTION, "alGetSource3f(AL_DIRECTION)")
+	}
+
+	/// Sets the source gain/volume (`AL_GAIN`, must be `>= 0.0`).
+
+	pub fun SetGain(self, gain: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("gain", gain)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_GAIN, gain)
+		CheckAlError(self.state.api, "alSourcef(AL_GAIN)")
+	}
+
+	/// Gets the source gain/volume (`AL_GAIN`).
+
+	pub fun GetGain(self) -> F32 ! OpenAlError {
+		self.GetFloat(AL_GAIN, "alGetSourcef(AL_GAIN)")
+	}
+
+	/// Sets the minimum clamped gain (`AL_MIN_GAIN`, in `[0.0, 1.0]`).
+
+	pub fun SetMinGain(self, gain: F32) -> Unit ! OpenAlError {
+		if gain < 0.0 || gain > 1.0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "minGain must be in [0.0, 1.0]"))
+		}
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_MIN_GAIN, gain)
+		CheckAlError(self.state.api, "alSourcef(AL_MIN_GAIN)")
+	}
+
+	/// Sets the maximum clamped gain (`AL_MAX_GAIN`, in `[0.0, 1.0]`).
+
+	pub fun SetMaxGain(self, gain: F32) -> Unit ! OpenAlError {
+		if gain < 0.0 || gain > 1.0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "maxGain must be in [0.0, 1.0]"))
+		}
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_MAX_GAIN, gain)
+		CheckAlError(self.state.api, "alSourcef(AL_MAX_GAIN)")
+	}
+
+	/// Sets the pitch multiplier (`AL_PITCH`, must be `> 0.0`, default `1.0`).
+
+	pub fun SetPitch(self, pitch: F32) -> Unit ! OpenAlError {
+		try ValidatePositive("pitch", pitch)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_PITCH, pitch)
+		CheckAlError(self.state.api, "alSourcef(AL_PITCH)")
+	}
+
+	/// Gets the pitch multiplier (`AL_PITCH`).
+
+	pub fun GetPitch(self) -> F32 ! OpenAlError {
+		self.GetFloat(AL_PITCH, "alGetSourcef(AL_PITCH)")
+	}
+
+	/// Enables or disables looping (`AL_LOOPING`).
+
+	pub fun SetLooping(self, looping: Bool) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		let flag = if looping { AL_TRUE } else { AL_FALSE }
+		self.state.api.alSourcei(self.state.id, AL_LOOPING, flag)
+		CheckAlError(self.state.api, "alSourcei(AL_LOOPING)")
+	}
+
+	/// Returns `true` if looping is enabled (`AL_LOOPING`).
+
+	pub fun IsLooping(self) -> Bool ! OpenAlError {
+		let v = try self.GetInt(AL_LOOPING, "alGetSourcei(AL_LOOPING)")
+		.Ok(v != AL_FALSE)
+	}
+
+	/// Sets whether position/velocity/direction are relative to the listener (`AL_SOURCE_RELATIVE`).
+
+	pub fun SetRelative(self, relative: Bool) -> Unit ! OpenAlError {
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		let flag = if relative { AL_TRUE } else { AL_FALSE }
+		self.state.api.alSourcei(self.state.id, AL_SOURCE_RELATIVE, flag)
+		CheckAlError(self.state.api, "alSourcei(AL_SOURCE_RELATIVE)")
+	}
+
+	/// Returns `true` if the source is positioned relative to the listener (`AL_SOURCE_RELATIVE`).
+
+	pub fun IsRelative(self) -> Bool ! OpenAlError {
+		let v = try self.GetInt(AL_SOURCE_RELATIVE, "alGetSourcei(AL_SOURCE_RELATIVE)")
+		.Ok(v != AL_FALSE)
+	}
+
+	/// Sets the reference distance for attenuation (`AL_REFERENCE_DISTANCE`, `>= 0.0`).
+
+	pub fun SetReferenceDistance(self, dist: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("referenceDistance", dist)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_REFERENCE_DISTANCE, dist)
+		CheckAlError(self.state.api, "alSourcef(AL_REFERENCE_DISTANCE)")
+	}
+
+	/// Sets the maximum attenuation distance (`AL_MAX_DISTANCE`, `>= 0.0`).
+
+	pub fun SetMaxDistance(self, dist: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("maxDistance", dist)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_MAX_DISTANCE, dist)
+		CheckAlError(self.state.api, "alSourcef(AL_MAX_DISTANCE)")
+	}
+
+	/// Sets the distance rolloff factor (`AL_ROLLOFF_FACTOR`, `>= 0.0`).
+
+	pub fun SetRolloffFactor(self, factor: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("rolloffFactor", factor)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_ROLLOFF_FACTOR, factor)
+		CheckAlError(self.state.api, "alSourcef(AL_ROLLOFF_FACTOR)")
+	}
+
+	/// Sets the directional sound cone inner and outer angles in degrees (`[0, 360]`).
+
+	pub fun SetConeAngles(self, innerDegrees: F32, outerDegrees: F32) -> Unit ! OpenAlError {
+		try ValidateAngle("coneInnerAngle", innerDegrees)
+		try ValidateAngle("coneOuterAngle", outerDegrees)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_CONE_INNER_ANGLE, innerDegrees)
+		try CheckAlError(self.state.api, "alSourcef(AL_CONE_INNER_ANGLE)")
+		self.state.api.alSourcef(self.state.id, AL_CONE_OUTER_ANGLE, outerDegrees)
+		CheckAlError(self.state.api, "alSourcef(AL_CONE_OUTER_ANGLE)")
+	}
+
+	/// Sets the gain multiplier outside the outer cone (`AL_CONE_OUTER_GAIN`, in `[0.0, 1.0]`).
+
+	pub fun SetConeOuterGain(self, gain: F32) -> Unit ! OpenAlError {
+		if gain < 0.0 || gain > 1.0 {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "coneOuterGain must be in [0.0, 1.0]"))
+		}
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_CONE_OUTER_GAIN, gain)
+		CheckAlError(self.state.api, "alSourcef(AL_CONE_OUTER_GAIN)")
+	}
+
+	/// Sets the playback offset in seconds (`AL_SEC_OFFSET`, `>= 0.0`).
+
+	pub fun SetSecOffset(self, seconds: F32) -> Unit ! OpenAlError {
+		try ValidateNonNegative("secOffset", seconds)
+		if !self.state.valid {
+			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
+		}
+		self.state.api.alSourcef(self.state.id, AL_SEC_OFFSET, seconds)
+		CheckAlError(self.state.api, "alSourcef(AL_SEC_OFFSET)")
+	}
+
+	/// Gets the current playback offset in seconds (`AL_SEC_OFFSET`).
+
+	pub fun GetSecOffset(self) -> F32 ! OpenAlError {
+		self.GetFloat(AL_SEC_OFFSET, "alGetSourcef(AL_SEC_OFFSET)")
+	}
+}
