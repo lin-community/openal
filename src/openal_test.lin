@@ -338,7 +338,6 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	if !IsAvailable() { return }
 
 	let dev = match OpenDefaultDevice() {
-
 		.Ok(d) => d
 		.Err(_) => return
 	}
@@ -347,7 +346,6 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	t.Assert(dev.IsValid())
 
 	let ctx = match dev.CreateContext() {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("CreateContext failed: " + e.ToString())
@@ -453,5 +451,95 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	match src.Play() {
 		.Ok(_) => t.Fail("Play on destroyed source should fail")
 		.Err(e) => t.Assert(e.IsInvalidHandle())
+	}
+}
+
+@Test
+fun TestContextMismatchAndAlsizeiBounds(t: ^testing.Test) {
+	t.Equal(ErrorCodeName(ERR_CONTEXT_MISMATCH), "ERR_CONTEXT_MISMATCH")
+	let mismatchErr = OpenAlError.New(ERR_CONTEXT_MISMATCH, "owning context is not current")
+	t.Assert(mismatchErr.IsContextMismatch())
+	t.Assert(!mismatchErr.IsInvalidHandle())
+
+	// Context pointer identity helper (None never matches).
+	t.Assert(!ContextHandlesMatch(.None, .None))
+	let p1: ?*ALCcontext = .Some(unsafe { 0x1234 as USize as *ALCcontext })
+	let p2: ?*ALCcontext = .Some(unsafe { 0x5678 as USize as *ALCcontext })
+	t.Assert(ContextHandlesMatch(p1, p1))
+	t.Assert(!ContextHandlesMatch(p1, p2))
+	t.Assert(!ContextHandlesMatch(p1, .None))
+
+	// ALsizei is signed 32-bit: reject > INT32_MAX bytes instead of truncating.
+	match ValidateBufferUpload(.Mono8, 2147483648, 44100) {
+		.Ok(_) => t.Fail("expected byte length above ALsizei range to fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateBufferUpload(.Mono8, 2147483647, 44100) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("boundary byte length should be accepted: " + e.ToString())
+	}
+	match ValidateI16SampleCount(1073741824) {
+		.Ok(_) => t.Fail("expected sample count above I32 sample limit to fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateI16SampleCount(1073741823) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("boundary I16 sample count should be accepted: " + e.ToString())
+	}
+	match ValidateI16SampleCount(-1) {
+		.Ok(_) => t.Fail("negative sample count should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostSystemLibraryPath() -> String {
+	"kernel32.dll"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"/usr/lib/libSystem.B.dylib"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"libc.so.6"
+}
+
+@Test
+fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
+	let bad = HostSystemLibraryPath()
+	let cands = CandidateLibraryPaths(bad)
+	match LoadApi(bad) {
+		.Ok(api) => t.Assert(api.LibraryPath() != bad)
+		.Err(err) => {
+			t.Equal(err.code, ERR_SYMBOL_NOT_FOUND)
+			t.Assert(err.message.Contains(cands[cands.Len() - 1]))
+		}
+	}
+}
+
+@Test
+fun TestConcurrentDefaultLoader(t: ^testing.Test) {
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		tasks.Push(spawn {
+			match LoadApi("") {
+				.Ok(api) => api.Handle() as USize as I64
+				.Err(_) => 0
+			}
+		})
+		i += 1
+	}
+	var first: I64 = -1
+	for tk in tasks {
+		let h = tk.Join()
+		if first == -1 {
+			first = h
+		} else {
+			t.Equal(h, first)
+		}
 	}
 }
