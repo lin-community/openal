@@ -11,6 +11,12 @@ Raw bindings (`src/raw.lin`) are generated directly from the official OpenAL Sof
 - **Full 3D Spatial Audio API**: `Vec3`, `Orientation`, `DistanceModel`, listener position/velocity/orientation/gain, source position/velocity/direction/gain/pitch/looping/attenuation/cones, and streaming buffer queues (`QueueBuffers` / `UnqueueBuffers`).
 - **Structured Error Handling**: Automatic `alGetError()` / `alcGetError()` checking converted into `OpenAlError` with symbolic `AL_*` / `ALC_*` diagnostics and upfront parameter validation.
 
+## Context Ownership & Size Limits
+
+`Buffer` and `Source` retain their owning `Context` handle. Operations on buffers/sources return `ERR_INVALID_HANDLE` after the owning context is destroyed and `ERR_CONTEXT_MISMATCH` when a different context is current; use `ctx.MakeCurrent()` first. `Destroy()` temporarily switches to the owner context for cleanup if needed. `SetData` / `SetDataI16` reject byte lengths/sample counts that would overflow OpenAL's signed 32-bit `ALsizei`.
+
+On macOS, Homebrew `openal-soft` is keg-only; besides `/opt/homebrew/lib` the loader also searches `/opt/homebrew/opt/openal-soft/lib/libopenal.dylib` and `/usr/local/opt/openal-soft/lib/libopenal.dylib`, or set `LIN_OPENAL_LIB`.
+
 ## Regenerating Raw Bindings
 
 `src/raw.lin` is generated from `headers/AL/al.h` and `headers/AL/alc.h` with [`bindgen`](https://github.com/lin-community/bindgen):
