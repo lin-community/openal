@@ -2,7 +2,6 @@
 
 import std.ffi
 import std.os
-import core.atomic
 
 pub const ERR_LIBRARY_NOT_FOUND: I32 = -1
 pub const ERR_SYMBOL_NOT_FOUND: I32 = -2
@@ -697,18 +696,36 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^Api ! LoadError {
 }
 
 unsafe var gDefaultApi: ?^Api = .None
-unsafe var gApiLoadLock: atomic.Bool = atomic.Bool.New(false)
+// Retired handles stay mapped until process exit to eliminate hot-swap use-after-free.
+unsafe var gRetiredHandles: List[*ffi.CVoid] = []
+// Channel semaphore: token present means locked, empty means unlocked.
+let gLoadLock: Channel[Bool] = Channel[Bool].New(1)
+let gLoadReleaseSignal: Channel[Bool] = Channel[Bool].New(1)
 
-fun AcquireApiLoadLock() {
-	unsafe {
-		for !gApiLoadLock.CompareExchange(false, true) {
+fun AcquireLoadLock() {
+	for true {
+		match gLoadLock.TrySend(true) {
+			.Ok => {
+				return
+			}
+			.Full => {
+				_ = <-gLoadReleaseSignal
+			}
+			.Closed => {
+				panic "dynamic loader lock channel closed"
+			}
 		}
 	}
 }
 
-fun ReleaseApiLoadLock() {
+fun ReleaseLoadLock() {
+	_ = <-gLoadLock
+	_ = gLoadReleaseSignal.TrySend(true)
+}
+
+fun RetireHandle(handle: *ffi.CVoid) {
 	unsafe {
-		gApiLoadLock.Store(false)
+		gRetiredHandles.Push(handle)
 	}
 }
 
@@ -748,41 +765,58 @@ fun LoadApiFromCandidates(candidates: List[String], cacheDefault: Bool) -> ^Api 
 	.Err(LoadError.New(ERR_LIBRARY_NOT_FOUND, "unable to load openal shared library (tried: " + tried + "); set LIN_OPENAL_LIB"))
 }
 
-/// Loads the shared library (using cached default when `overridePath` is empty).
-pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {
+fun ExactOverrideCandidates(overridePath: String) -> List[String] {
+	let exact: List[String] = []
+	exact.Push(overridePath)
+	exact
+}
+
+fun LoadApiLocked(overridePath: String) -> ^Api ! LoadError {
 	if overridePath == "" {
-		AcquireApiLoadLock()
-		defer {
-			ReleaseApiLoadLock()
-		}
 		if let .Some(cached) = unsafe gDefaultApi {
 			return .Ok(cached)
 		}
-		return LoadApiFromCandidates(CandidateLibraryPaths(""), true)
 	}
-	LoadApiFromCandidates(CandidateLibraryPaths(overridePath), false)
+	let candidates = if overridePath != "" { ExactOverrideCandidates(overridePath) } else { CandidateLibraryPaths("") }
+	LoadApiFromCandidates(candidates, overridePath == "")
+}
+
+/// Loads the shared library (using cached default when `overridePath` is empty).
+pub fun LoadApi(overridePath: String) -> ^Api ! LoadError {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	LoadApiLocked(overridePath)
 }
 
 /// Explicitly loads the shared library from `path` and sets it as the default backend.
 pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
 	// Always open a fresh uncached handle: LoadApi("") returns the cached ^Api,
-	// which would be double-closed when replacing gDefaultApi below.
-	let api = try LoadApiFromCandidates(CandidateLibraryPaths(path), false)
-	AcquireApiLoadLock()
-	let old = unsafe gDefaultApi
+	// and the active API table is switched only after every symbol resolves.
+	let candidates = if path != "" { ExactOverrideCandidates(path) } else { CandidateLibraryPaths("") }
+	let api = try LoadApiFromCandidates(candidates, false)
+	let prev = unsafe gDefaultApi
 	unsafe {
 		gDefaultApi = .Some(api)
 	}
-	ReleaseApiLoadLock()
-	if let .Some(prev) = old {
-		DynClose(prev.handle)
+	if let .Some(old) = prev {
+		RetireHandle(old.handle)
 	}
 	.Ok(.())
 }
 
 /// Returns `true` if a usable shared library can be loaded on this machine.
 pub fun IsAvailable() -> Bool {
-	match LoadApi("") {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	match LoadApiLocked("") {
 		.Ok(_) => true
 		.Err(_) => false
 	}
@@ -790,13 +824,14 @@ pub fun IsAvailable() -> Bool {
 
 /// Returns the loaded library path, or `""` if not loaded yet.
 pub fun LoadedLibraryPath() -> String {
-	AcquireApiLoadLock()
-	let path = match unsafe gDefaultApi {
+	AcquireLoadLock()
+	defer {
+		ReleaseLoadLock()
+	}
+	match unsafe gDefaultApi {
 		.Some(api) => api.path
 		.None => ""
 	}
-	ReleaseApiLoadLock()
-	path
 }
 
 def Api {

@@ -515,7 +515,9 @@ fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
 		.Ok(api) => t.Assert(api.LibraryPath() != bad)
 		.Err(err) => {
 			t.Equal(err.code, ERR_SYMBOL_NOT_FOUND)
-			t.Assert(err.message.Contains(cands[cands.Len() - 1]))
+			t.Assert(err.message.Contains(bad))
+			// A non-empty explicit path is exact and must not fall back to defaults.
+			t.Assert(!err.message.Contains(cands[cands.Len() - 1]))
 		}
 	}
 }
@@ -548,6 +550,13 @@ fun TestConcurrentDefaultLoader(t: ^testing.Test) {
 fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
 	if !IsAvailable() { return }
 	let before = LoadedLibraryPath()
+	let beforeApi = match LoadApi("") {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail("LoadApi before reload failed: " + e.ToString())
+			return
+		}
+	}
 	match LoadLibraryFrom("") {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -557,9 +566,139 @@ fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
 	}
 	t.Assert(LoadedLibraryPath().Len() > 0)
 	t.Equal(LoadedLibraryPath(), before)
+	// Retired handle must stay mapped: old API remains callable after hot swap.
+	_ = beforeApi.alGetError()
 	// Cached API must remain usable after replacing the default handle.
 	match LoadApi("") {
 		.Ok(api) => t.Assert(api.LibraryPath().Len() > 0)
 		.Err(e) => t.Fail("LoadApi after LoadLibraryFrom failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
+	let missing = "__nonexistent_openal_explicit_path__.so"
+	let defaultFirst = CandidateLibraryPaths("")[0]
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => {
+			t.Fail("expected missing explicit path to fail")
+			return
+		}
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			// Only the explicit path is tried; no env/default fallback candidates.
+			t.Assert(err.message.Contains("(tried: " + missing + ")"))
+			t.Assert(!err.message.Contains(defaultFirst))
+		}
+	}
+	if !IsAvailable() {
+		t.Equal(LoadedLibraryPath(), "")
+		return
+	}
+	let beforePath = LoadedLibraryPath()
+	let beforeHandle = match LoadApi("") {
+		.Ok(api) => api.Handle() as USize as I64
+		.Err(e) => {
+			t.Fail("LoadApi failed: " + e.ToString())
+			return
+		}
+	}
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected missing explicit path to fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	match LoadApi(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadApi to fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi("") {
+		.Ok(api) => t.Equal(api.Handle() as USize as I64, beforeHandle)
+		.Err(e) => t.Fail("cached API lost after failed load: " + e.ToString())
+	}
+}
+
+fun ConcurrentLoaderWorker(id: I64, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var i: I64 = 0
+	for i < iters {
+		let lane = id % 4
+		if lane == 0 {
+			match LoadLibraryFrom("__missing_openal_race__.so") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 1 {
+			match LoadApi("") {
+				.Ok(api) => {
+					if api.LibraryPath().Len() == 0 {
+						ok = 0
+					}
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 2 {
+			let avail = IsAvailable()
+			let path = LoadedLibraryPath()
+			if avail && path.Len() == 0 {
+				ok = 0
+			}
+			if !avail && path.Len() != 0 {
+				ok = 0
+			}
+		} else {
+			match LoadLibraryFrom("") {
+				.Ok(_) => {
+					if LoadedLibraryPath().Len() == 0 {
+						ok = 0
+					}
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentLoaderMixedCalls(t: ^testing.Test) {
+	if !IsAvailable() {
+		// Still verify concurrent missing-path failures are race-free on hosts without OpenAL.
+		let tasksNoLib: List[Task[I64]] = []
+		var j: I64 = 0
+		for j < 4 {
+			let id = j
+			tasksNoLib.Push(spawn { ConcurrentLoaderWorker(id, 16) })
+			j += 1
+		}
+		for tk in tasksNoLib {
+			t.Equal(tk.Join(), 1)
+		}
+		return
+	}
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let id = i
+		tasks.Push(spawn { ConcurrentLoaderWorker(id, 16) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
 	}
 }

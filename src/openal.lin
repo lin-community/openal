@@ -1182,11 +1182,11 @@ def Context {
 		}
 		.Ok(Buffer{
 			state: box BufferState{
-			api: self.state.api
-			context: self
-			id: id
-			valid: true
-		}
+				api: self.state.api
+				context: self
+				id: id
+				valid: true
+			}
 		})
 	}
 
@@ -1205,11 +1205,11 @@ def Context {
 		}
 		.Ok(Source{
 			state: box SourceStateData{
-			api: self.state.api
-			context: self
-			id: id
-			valid: true
-		}
+				api: self.state.api
+				context: self
+				id: id
+				valid: true
+			}
 		})
 	}
 }
