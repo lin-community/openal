@@ -2,11 +2,11 @@
 
 OpenAL 1.1 (OpenAL Soft) dynamic FFI bindings and idiomatic 3D spatial audio wrappers for Lin.
 
-Raw bindings (`src/raw.lin`) are generated directly from the official OpenAL Soft headers (`headers/AL/al.h` and `headers/AL/alc.h`) using `bindgen --mode dynamic` (`std.ffi` + `LoadLibraryA`/`dlopen`, zero link-time C toolchain dependency).
+Raw bindings (`src/raw.lin`) are generated directly from the official OpenAL Soft headers (`headers/AL/al.h` and `headers/AL/alc.h`) using `bindgen --mode dynamic` (`core.ffi` ABI types + `std.ffi` C-string helpers + `LoadLibraryA`/`dlopen`, zero link-time C toolchain dependency).
 
 ## Features
 
-- **Dynamic Loading (`std.ffi`)**: Loads OpenAL Soft / OpenAL32 at runtime with cross-platform candidate resolution (`soft_oal.dll` / `OpenAL32.dll` / `libopenal.so.1` / `libopenal.so` / `libopenal.1.dylib` / `libopenal.dylib`) and `LIN_OPENAL_LIB` environment variable override.
+- **Dynamic Loading (`core.ffi` / `std.ffi`)**: Loads OpenAL Soft / OpenAL32 at runtime with cross-platform candidate resolution (`soft_oal.dll` / `OpenAL32.dll` / `libopenal.so.1` / `libopenal.so` / `libopenal.1.dylib` / `libopenal.dylib`) and `LIN_OPENAL_LIB` environment variable override.
 - **Idiomatic `defer` Resource Management**: `Device`, `Context`, `Buffer`, and `Source` all provide idempotent `Close()`/`Destroy()` methods designed for Lin's `defer`.
 - **Full 3D Spatial Audio API**: `Vec3`, `Orientation`, `DistanceModel`, listener position/velocity/orientation/gain, source position/velocity/direction/gain/pitch/looping/attenuation/cones, and streaming buffer queues (`QueueBuffers` / `UnqueueBuffers`).
 - **Structured Error Handling**: Automatic `alGetError()` / `alcGetError()` checking converted into `OpenAlError` with symbolic `AL_*` / `ALC_*` diagnostics and upfront parameter validation.

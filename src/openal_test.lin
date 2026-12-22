@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import std.ffi
 import std.testing
 
 // --- Offline Unit Tests (always run, no native OpenAL shared library required) ---
@@ -288,6 +287,29 @@ fun TestParseDoubleNullStrings(t: ^testing.Test) {
 	t.Equal(names.Len(), 2)
 	t.Equal(names[0], "OpenAL Soft")
 	t.Equal(names[1], "HDMI")
+}
+
+@Test
+fun TestInteriorNulCStringPathsRejected(t: ^testing.Test) {
+	// loaders must reject interior NUL bytes instead of truncating C strings silently.
+	match LoadApi("bad\0path") {
+		.Ok(_) => t.Fail("interior NUL library path must fail")
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(err.message.Contains("tried:"))
+		}
+	}
+	match LoadLibraryFrom("bad\0path") {
+		.Ok(_) => t.Fail("interior NUL explicit path must fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	// Double-NUL parser must handle empty/zero-byte inputs without reading past bounds.
+	let zeroByte: List[U8] = [0]
+	var names: List[String] = ["sentinel"]
+	fixed (zeroByte) {
+		names = ParseDoubleNullStrings(.Some(unsafe zeroByte.AsPtr()))
+	}
+	t.Equal(names.Len(), 0)
 }
 
 @Test

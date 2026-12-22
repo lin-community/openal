@@ -4,7 +4,8 @@
 //! providing structured errors, `defer`-safe RAII handles (`Device`, `Context`,
 //! `Buffer`, `Source`), and ergonomic 3D listener/source spatial audio APIs.
 
-import std.ffi
+import std.alloc
+import std.ffi as sffi
 
 // --- Binding Error Codes ---
 // Note: ERR_LIBRARY_NOT_FOUND (-1) and ERR_SYMBOL_NOT_FOUND (-2) are defined in `src/raw.lin`.
@@ -529,7 +530,7 @@ pub fun ParseDoubleNullStrings(ptr: ?*U8) -> List[String] {
 		let first = unsafe base[offset]
 		if first == 0 { break }
 		let startAddr = base as USize + offset as USize
-		let item = unsafe ffi.StringFromC(startAddr as *U8)
+		let item = unsafe sffi.StringFromC(startAddr as *U8)
 		out.Push(item)
 		offset += item.Len() + 1
 	}
@@ -685,7 +686,7 @@ pub fun DefaultDeviceName() -> String ! OpenAlError {
 		.None => api.alcGetString(.None, ALC_DEFAULT_DEVICE_SPECIFIER)
 	}
 	match raw {
-		.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+		.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 		.None => .Ok("")
 	}
 }
@@ -717,9 +718,12 @@ pub fun OpenDeviceFrom(libPath: String, name: String) -> Device ! OpenAlError {
 	if name == "" {
 		rawDev = api.alcOpenDevice(.None)
 	} else {
-		let cname = unsafe ffi.ToCString(name)
+		let cname = match unsafe sffi.ToCString(name) {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "device name contains an interior NUL byte"))
+		}
 		defer {
-			unsafe ffi.Free(cname as *ffi.CVoid)
+			unsafe alloc.Free(cname)
 		}
 		rawDev = api.alcOpenDevice(.Some(cname))
 	}
@@ -779,7 +783,7 @@ def Device {
 			.None => self.state.api.alcGetString(.Some(ptr), ALC_DEVICE_SPECIFIER)
 		}
 		match raw {
-			.Some(s) => .Ok(unsafe ffi.StringFromC(s))
+			.Some(s) => .Ok(unsafe sffi.StringFromC(s))
 			.None => .Ok("")
 		}
 	}
@@ -806,9 +810,12 @@ def Device {
 			.Some(p) => p
 			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
 		}
-		let cext = unsafe ffi.ToCString(extName)
+		let cext = match unsafe sffi.ToCString(extName) {
+			.Some(p) => p
+			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "extension name contains an interior NUL byte"))
+		}
 		defer {
-			unsafe ffi.Free(cext as *ffi.CVoid)
+			unsafe alloc.Free(cext)
 		}
 		let res = self.state.api.alcIsExtensionPresent(.Some(ptr), .Some(cext))
 		try CheckAlcError(self.state.api, .Some(ptr), "alcIsExtensionPresent")
@@ -988,7 +995,7 @@ def Context {
 		let raw = self.state.api.alGetString(param)
 		try CheckAlError(self.state.api, label)
 		match raw {
-			.Some(p) => .Ok(unsafe ffi.StringFromC(p))
+			.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 			.None => .Ok("")
 		}
 	}
