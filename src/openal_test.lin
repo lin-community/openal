@@ -1,6 +1,5 @@
 @file:When(BuildTarget.IS_TEST)
 
-import std.ffi
 import std.testing
 
 // --- Offline Unit Tests (always run, no native OpenAL shared library required) ---
@@ -338,7 +337,6 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	if !IsAvailable() { return }
 
 	let dev = match OpenDefaultDevice() {
-
 		.Ok(d) => d
 		.Err(_) => return
 	}
@@ -347,7 +345,6 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	t.Assert(dev.IsValid())
 
 	let ctx = match dev.CreateContext() {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("CreateContext failed: " + e.ToString())
