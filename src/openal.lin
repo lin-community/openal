@@ -130,9 +130,9 @@ def OpenAlError {
 	pub fun ToString(self) -> String {
 		let name = ErrorCodeName(self.code)
 		if self.alCode != 0 {
-			return name + "(" + I64ToString(self.code as I64) + ", al=" + I64ToString(self.alCode as I64) + "): " + self.message
+			return name + "(" + (self.code as I64).ToString() + ", al=" + (self.alCode as I64).ToString() + "): " + self.message
 		}
-		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+		name + "(" + (self.code as I64).ToString() + "): " + self.message
 	}
 }
 
@@ -435,7 +435,7 @@ def AlcVersion {
 	/// Formats the version as `"major.minor"`.
 
 	pub fun ToString(self) -> String {
-		I64ToString(self.major as I64) + "." + I64ToString(self.minor as I64)
+		(self.major as I64).ToString() + "." + (self.minor as I64).ToString()
 	}
 }
 
