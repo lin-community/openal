@@ -4,7 +4,6 @@
 //! providing structured errors, `defer`-safe RAII handles (`Device`, `Context`,
 //! `Buffer`, `Source`), and ergonomic 3D listener/source spatial audio APIs.
 
-import core.ffi
 import std.alloc
 import std.ffi as sffi
 
@@ -16,6 +15,7 @@ pub const ERR_INVALID_ARGUMENT: I32 = -4
 pub const ERR_AL_ERROR: I32 = -5
 pub const ERR_ALC_ERROR: I32 = -6
 pub const ERR_OPERATION_FAILED: I32 = -7
+pub const ERR_CONTEXT_MISMATCH: I32 = -8
 
 /// Returns a human-readable symbolic name for an `openal` binding error code.
 pub fun ErrorCodeName(code: I32) -> String {
@@ -27,6 +27,7 @@ pub fun ErrorCodeName(code: I32) -> String {
 		-5 => "ERR_AL_ERROR"
 		-6 => "ERR_ALC_ERROR"
 		-7 => "ERR_OPERATION_FAILED"
+		-8 => "ERR_CONTEXT_MISMATCH"
 		_ => "ERR_UNKNOWN"
 	}
 }
@@ -118,14 +119,20 @@ def OpenAlError {
 		self.code == ERR_ALC_ERROR
 	}
 
+	/// Returns `true` if an operation targeted an object owned by a non-current context.
+
+	pub fun IsContextMismatch(self) -> Bool {
+		self.code == ERR_CONTEXT_MISMATCH
+	}
+
 	/// Formats the error as a readable diagnostic string.
 
 	pub fun ToString(self) -> String {
 		let name = ErrorCodeName(self.code)
 		if self.alCode != 0 {
-			return name + "(" + I64ToString(self.code as I64) + ", al=" + I64ToString(self.alCode as I64) + "): " + self.message
+			return name + "(" + (self.code as I64).ToString() + ", al=" + (self.alCode as I64).ToString() + "): " + self.message
 		}
-		name + "(" + I64ToString(self.code as I64) + "): " + self.message
+		name + "(" + (self.code as I64).ToString() + "): " + self.message
 	}
 }
 
@@ -428,7 +435,7 @@ def AlcVersion {
 	/// Formats the version as `"major.minor"`.
 
 	pub fun ToString(self) -> String {
-		I64ToString(self.major as I64) + "." + I64ToString(self.minor as I64)
+		(self.major as I64).ToString() + "." + (self.minor as I64).ToString()
 	}
 }
 
@@ -551,6 +558,20 @@ fun ValidateAngle(name: String, degrees: F32) -> Unit ! OpenAlError {
 	.Ok(.())
 }
 
+/// Maximum byte length accepted by OpenAL's 32-bit signed `ALsizei`.
+const MAX_ALSIZEI: I64 = 2147483647
+
+/// Validates an `I16` sample count before converting to bytes/`ALsizei`.
+fun ValidateI16SampleCount(samples: I64) -> Unit ! OpenAlError {
+	if samples < 0 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "sample count cannot be negative"))
+	}
+	if samples > MAX_ALSIZEI / 2 {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "sample count exceeds ALsizei byte limit"))
+	}
+	.Ok(.())
+}
+
 fun ValidateBufferUpload(format: BufferFormat, byteLen: I64, sampleRate: I32) -> Unit ! OpenAlError {
 	if sampleRate <= 0 {
 		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "sampleRate must be greater than zero"))
@@ -558,11 +579,101 @@ fun ValidateBufferUpload(format: BufferFormat, byteLen: I64, sampleRate: I32) ->
 	if byteLen < 0 {
 		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer length cannot be negative"))
 	}
+	if byteLen > MAX_ALSIZEI {
+		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer byte length exceeds ALsizei range"))
+	}
 	let frameBytes = format.FrameBytes() as I64
 	if byteLen % frameBytes != 0 {
 		return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer byte length must be a multiple of frame size"))
 	}
 	.Ok(.())
+}
+
+fun ContextHandlesMatch(owner: ?*ALCcontext, current: ?*ALCcontext) -> Bool {
+	match owner {
+		.Some(op) => match current {
+			.Some(cp) => op as USize == cp as USize
+			.None => false
+		}
+		.None => false
+	}
+}
+
+fun EnsureContextCurrent(owner: Context, api: ^Api, op: String) -> Unit ! OpenAlError {
+	if !owner.IsValid() {
+		return .Err(OpenAlError.New(ERR_INVALID_HANDLE, op + ": owning context has been destroyed"))
+	}
+	let ownerPtr = owner.RawPtr()
+	if !ContextHandlesMatch(ownerPtr, api.alcGetCurrentContext()) {
+		return .Err(OpenAlError.New(ERR_CONTEXT_MISMATCH, op + ": owning context is not current"))
+	}
+	.Ok(.())
+}
+
+fun SameOwningContext(a: Context, b: Context) -> Bool {
+	ContextHandlesMatch(a.RawPtr(), b.RawPtr())
+}
+
+fun DeleteBufferInOwnerContext(api: ^Api, owner: Context, id: ALuint) {
+	if !owner.IsValid() { return }
+	let ownerPtr = match owner.RawPtr() {
+		.Some(p) => p
+		.None => return
+	}
+	let prev = api.alcGetCurrentContext()
+	var isCurrent = ContextHandlesMatch(.Some(ownerPtr), prev)
+	var switched = false
+	if !isCurrent {
+		if api.alcMakeContextCurrent(.Some(ownerPtr)) != 0 {
+			switched = true
+			isCurrent = true
+		}
+	}
+	if isCurrent {
+		var bid = id
+		api.alDeleteBuffers(1, .Some(unsafe &bid))
+	}
+	if switched {
+		match prev {
+			.Some(p) => {
+				_ = api.alcMakeContextCurrent(.Some(p))
+			}
+			.None => {
+				_ = api.alcMakeContextCurrent(.None)
+			}
+		}
+	}
+}
+
+fun DeleteSourceInOwnerContext(api: ^Api, owner: Context, id: ALuint) {
+	if !owner.IsValid() { return }
+	let ownerPtr = match owner.RawPtr() {
+		.Some(p) => p
+		.None => return
+	}
+	let prev = api.alcGetCurrentContext()
+	var isCurrent = ContextHandlesMatch(.Some(ownerPtr), prev)
+	var switched = false
+	if !isCurrent {
+		if api.alcMakeContextCurrent(.Some(ownerPtr)) != 0 {
+			switched = true
+			isCurrent = true
+		}
+	}
+	if isCurrent {
+		var sid = id
+		api.alDeleteSources(1, .Some(unsafe &sid))
+	}
+	if switched {
+		match prev {
+			.Some(p) => {
+				_ = api.alcMakeContextCurrent(.Some(p))
+			}
+			.None => {
+				_ = api.alcMakeContextCurrent(.None)
+			}
+		}
+	}
 }
 
 // --- Top-Level Device Discovery & Opening ---
@@ -607,9 +718,9 @@ pub fun OpenDeviceFrom(libPath: String, name: String) -> Device ! OpenAlError {
 	if name == "" {
 		rawDev = api.alcOpenDevice(.None)
 	} else {
-		let cname = match sffi.ToCString(name) {
+		let cname = match unsafe sffi.ToCString(name) {
 			.Some(p) => p
-			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "device name contains NUL byte"))
+			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "device name contains an interior NUL byte"))
 		}
 		defer {
 			unsafe alloc.Free(cname)
@@ -699,9 +810,9 @@ def Device {
 			.Some(p) => p
 			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
 		}
-		let cext = match sffi.ToCString(extName) {
+		let cext = match unsafe sffi.ToCString(extName) {
 			.Some(p) => p
-			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "extension name contains NUL byte"))
+			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "extension name contains an interior NUL byte"))
 		}
 		defer {
 			unsafe alloc.Free(cext)
@@ -1069,13 +1180,21 @@ def Context {
 		if !self.IsValid() {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
 		}
+		try EnsureContextCurrent(self, self.state.api, "alGenBuffers")
 		var id: ALuint = 0
 		self.state.api.alGenBuffers(1, .Some(unsafe &id))
 		try CheckAlError(self.state.api, "alGenBuffers")
 		if id == 0 {
 			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alGenBuffers returned id 0"))
 		}
-		.Ok(Buffer{ state: box BufferState{ api: self.state.api; id: id; valid: true } })
+		.Ok(Buffer{
+			state: box BufferState{
+				api: self.state.api
+				context: self
+				id: id
+				valid: true
+			}
+		})
 	}
 
 	/// Allocates a new OpenAL `Source` (`alGenSources`).
@@ -1084,6 +1203,7 @@ def Context {
 		if !self.IsValid() {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
 		}
+		try EnsureContextCurrent(self, self.state.api, "alGenSources")
 		var id: ALuint = 0
 		self.state.api.alGenSources(1, .Some(unsafe &id))
 		try CheckAlError(self.state.api, "alGenSources")
@@ -1091,7 +1211,12 @@ def Context {
 			return .Err(OpenAlError.New(ERR_OPERATION_FAILED, "alGenSources returned id 0"))
 		}
 		.Ok(Source{
-			state: box SourceStateData{ api: self.state.api; id: id; valid: true }
+			state: box SourceStateData{
+				api: self.state.api
+				context: self
+				id: id
+				valid: true
+			}
 		})
 	}
 }
@@ -1100,6 +1225,7 @@ def Context {
 
 struct BufferState {
 	api: ^Api
+	context: Context
 	id: ALuint
 	valid: Bool
 }
@@ -1115,8 +1241,7 @@ def Buffer {
 	/// Deletes the underlying OpenAL buffer (idempotent; safe to call from `defer`).
 	pub fun Destroy(self) {
 		if self.state.valid {
-			var id = self.state.id
-			self.state.api.alDeleteBuffers(1, .Some(unsafe &id))
+			DeleteBufferInOwnerContext(self.state.api, self.state.context, self.state.id)
 			self.state.valid = false
 			self.state.id = 0
 		}
@@ -1148,6 +1273,7 @@ def Buffer {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alBufferData")
 		if byteLen == 0 {
 			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
 		} else {
@@ -1165,11 +1291,13 @@ def Buffer {
 		if format.BytesPerSample() != 2 {
 			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "SetDataI16 requires Mono16 or Stereo16 format"))
 		}
+		try ValidateI16SampleCount(samples.Len())
 		let byteLen = samples.Len() * 2
 		try ValidateBufferUpload(format, byteLen, sampleRate)
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alBufferData(I16)")
 		if byteLen == 0 {
 			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
 		} else {
@@ -1185,6 +1313,7 @@ def Buffer {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, label)
 		var val: ALint = 0
 		self.state.api.alGetBufferi(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
@@ -1220,6 +1349,7 @@ def Buffer {
 
 struct SourceStateData {
 	api: ^Api
+	context: Context
 	id: ALuint
 	valid: Bool
 }
@@ -1235,8 +1365,7 @@ def Source {
 	/// Deletes the underlying OpenAL source (idempotent; safe to call from `defer`).
 	pub fun Destroy(self) {
 		if self.state.valid {
-			var id = self.state.id
-			self.state.api.alDeleteSources(1, .Some(unsafe &id))
+			DeleteSourceInOwnerContext(self.state.api, self.state.context, self.state.id)
 			self.state.valid = false
 			self.state.id = 0
 		}
@@ -1271,6 +1400,10 @@ def Source {
 		if !buffer.IsValid() {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "buffer has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcei(AL_BUFFER)")
+		if !SameOwningContext(self.state.context, buffer.state.context) {
+			return .Err(OpenAlError.New(ERR_CONTEXT_MISMATCH, "alSourcei(AL_BUFFER): buffer belongs to a different context"))
+		}
 		self.state.api.alSourcei(self.state.id, AL_BUFFER, buffer.Id() as ALint)
 		CheckAlError(self.state.api, "alSourcei(AL_BUFFER)")
 	}
@@ -1281,6 +1414,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcei(AL_BUFFER=0)")
 		self.state.api.alSourcei(self.state.id, AL_BUFFER, 0)
 		CheckAlError(self.state.api, "alSourcei(AL_BUFFER=0)")
 	}
@@ -1291,14 +1425,21 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourceQueueBuffers")
 		let count = buffers.Len()
 		if count == 0 { return .Ok(.()) }
+		if count > MAX_ALSIZEI {
+			return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "buffer queue count exceeds ALsizei range"))
+		}
 		let ids: List[ALuint] = []
 		var i: I64 = 0
 		for i < count {
 			let b = buffers[i]
 			if !b.IsValid() {
 				return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "queued buffer has been destroyed"))
+			}
+			if !SameOwningContext(self.state.context, b.state.context) {
+				return .Err(OpenAlError.New(ERR_CONTEXT_MISMATCH, "alSourceQueueBuffers: buffer belongs to a different context"))
 			}
 			ids.Push(b.Id())
 			i += 1
@@ -1318,6 +1459,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourceUnqueueBuffers")
 		let ids: List[ALuint] = []
 		if count == 0 { return .Ok(ids) }
 		var i: I32 = 0
@@ -1340,6 +1482,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcePlay")
 		self.state.api.alSourcePlay(self.state.id)
 		CheckAlError(self.state.api, "alSourcePlay")
 	}
@@ -1350,6 +1493,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcePause")
 		self.state.api.alSourcePause(self.state.id)
 		CheckAlError(self.state.api, "alSourcePause")
 	}
@@ -1360,6 +1504,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourceStop")
 		self.state.api.alSourceStop(self.state.id)
 		CheckAlError(self.state.api, "alSourceStop")
 	}
@@ -1370,6 +1515,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourceRewind")
 		self.state.api.alSourceRewind(self.state.id)
 		CheckAlError(self.state.api, "alSourceRewind")
 	}
@@ -1379,6 +1525,7 @@ def Source {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
 		var val: ALint = 0
+		try EnsureContextCurrent(self.state.context, self.state.api, label)
 		self.state.api.alGetSourcei(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
 		.Ok(val)
@@ -1389,6 +1536,7 @@ def Source {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
 		var val: ALfloat = 0.0
+		try EnsureContextCurrent(self.state.context, self.state.api, label)
 		self.state.api.alGetSourcef(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
 		.Ok(val)
@@ -1401,6 +1549,7 @@ def Source {
 		var x: ALfloat = 0.0
 		var y: ALfloat = 0.0
 		var z: ALfloat = 0.0
+		try EnsureContextCurrent(self.state.context, self.state.api, label)
 		self.state.api.alGetSource3f(self.state.id, param, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
 		try CheckAlError(self.state.api, label)
 		.Ok(Vec3.New(x, y, z))
@@ -1443,6 +1592,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSource3f(AL_POSITION)")
 		self.state.api.alSource3f(self.state.id, AL_POSITION, pos.x, pos.y, pos.z)
 		CheckAlError(self.state.api, "alSource3f(AL_POSITION)")
 	}
@@ -1459,6 +1609,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSource3f(AL_VELOCITY)")
 		self.state.api.alSource3f(self.state.id, AL_VELOCITY, vel.x, vel.y, vel.z)
 		CheckAlError(self.state.api, "alSource3f(AL_VELOCITY)")
 	}
@@ -1475,6 +1626,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSource3f(AL_DIRECTION)")
 		self.state.api.alSource3f(self.state.id, AL_DIRECTION, dir.x, dir.y, dir.z)
 		CheckAlError(self.state.api, "alSource3f(AL_DIRECTION)")
 	}
@@ -1492,6 +1644,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_GAIN)")
 		self.state.api.alSourcef(self.state.id, AL_GAIN, gain)
 		CheckAlError(self.state.api, "alSourcef(AL_GAIN)")
 	}
@@ -1511,6 +1664,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_MIN_GAIN)")
 		self.state.api.alSourcef(self.state.id, AL_MIN_GAIN, gain)
 		CheckAlError(self.state.api, "alSourcef(AL_MIN_GAIN)")
 	}
@@ -1524,6 +1678,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_MAX_GAIN)")
 		self.state.api.alSourcef(self.state.id, AL_MAX_GAIN, gain)
 		CheckAlError(self.state.api, "alSourcef(AL_MAX_GAIN)")
 	}
@@ -1535,6 +1690,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_PITCH)")
 		self.state.api.alSourcef(self.state.id, AL_PITCH, pitch)
 		CheckAlError(self.state.api, "alSourcef(AL_PITCH)")
 	}
@@ -1552,6 +1708,7 @@ def Source {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
 		let flag = if looping { AL_TRUE } else { AL_FALSE }
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcei(AL_LOOPING)")
 		self.state.api.alSourcei(self.state.id, AL_LOOPING, flag)
 		CheckAlError(self.state.api, "alSourcei(AL_LOOPING)")
 	}
@@ -1570,6 +1727,7 @@ def Source {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
 		let flag = if relative { AL_TRUE } else { AL_FALSE }
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcei(AL_SOURCE_RELATIVE)")
 		self.state.api.alSourcei(self.state.id, AL_SOURCE_RELATIVE, flag)
 		CheckAlError(self.state.api, "alSourcei(AL_SOURCE_RELATIVE)")
 	}
@@ -1588,6 +1746,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_REFERENCE_DISTANCE)")
 		self.state.api.alSourcef(self.state.id, AL_REFERENCE_DISTANCE, dist)
 		CheckAlError(self.state.api, "alSourcef(AL_REFERENCE_DISTANCE)")
 	}
@@ -1599,6 +1758,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_MAX_DISTANCE)")
 		self.state.api.alSourcef(self.state.id, AL_MAX_DISTANCE, dist)
 		CheckAlError(self.state.api, "alSourcef(AL_MAX_DISTANCE)")
 	}
@@ -1610,6 +1770,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_ROLLOFF_FACTOR)")
 		self.state.api.alSourcef(self.state.id, AL_ROLLOFF_FACTOR, factor)
 		CheckAlError(self.state.api, "alSourcef(AL_ROLLOFF_FACTOR)")
 	}
@@ -1622,6 +1783,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_CONE_INNER_ANGLE)")
 		self.state.api.alSourcef(self.state.id, AL_CONE_INNER_ANGLE, innerDegrees)
 		try CheckAlError(self.state.api, "alSourcef(AL_CONE_INNER_ANGLE)")
 		self.state.api.alSourcef(self.state.id, AL_CONE_OUTER_ANGLE, outerDegrees)
@@ -1637,6 +1799,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_CONE_OUTER_GAIN)")
 		self.state.api.alSourcef(self.state.id, AL_CONE_OUTER_GAIN, gain)
 		CheckAlError(self.state.api, "alSourcef(AL_CONE_OUTER_GAIN)")
 	}
@@ -1648,6 +1811,7 @@ def Source {
 		if !self.state.valid {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "source has been destroyed"))
 		}
+		try EnsureContextCurrent(self.state.context, self.state.api, "alSourcef(AL_SEC_OFFSET)")
 		self.state.api.alSourcef(self.state.id, AL_SEC_OFFSET, seconds)
 		CheckAlError(self.state.api, "alSourcef(AL_SEC_OFFSET)")
 	}

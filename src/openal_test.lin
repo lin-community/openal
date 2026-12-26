@@ -290,6 +290,29 @@ fun TestParseDoubleNullStrings(t: ^testing.Test) {
 }
 
 @Test
+fun TestInteriorNulCStringPathsRejected(t: ^testing.Test) {
+	// loaders must reject interior NUL bytes instead of truncating C strings silently.
+	match LoadApi("bad\0path") {
+		.Ok(_) => t.Fail("interior NUL library path must fail")
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			t.Assert(err.message.Contains("tried:"))
+		}
+	}
+	match LoadLibraryFrom("bad\0path") {
+		.Ok(_) => t.Fail("interior NUL explicit path must fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	// Double-NUL parser must handle empty/zero-byte inputs without reading past bounds.
+	let zeroByte: List[U8] = [0]
+	var names: List[String] = ["sentinel"]
+	fixed (zeroByte) {
+		names = ParseDoubleNullStrings(.Some(unsafe zeroByte.AsPtr()))
+	}
+	t.Equal(names.Len(), 0)
+}
+
+@Test
 fun TestLibraryResolutionAndMissingBackend(t: ^testing.Test) {
 	let win = ResolveLibraryCandidates("C:\\custom\\soft_oal.dll", "", "windows")
 	t.Assert(win.Len() >= 3)
@@ -450,5 +473,254 @@ fun TestLiveOpenAlSpatialAudioLifecycle(t: ^testing.Test) {
 	match src.Play() {
 		.Ok(_) => t.Fail("Play on destroyed source should fail")
 		.Err(e) => t.Assert(e.IsInvalidHandle())
+	}
+}
+
+@Test
+fun TestContextMismatchAndAlsizeiBounds(t: ^testing.Test) {
+	t.Equal(ErrorCodeName(ERR_CONTEXT_MISMATCH), "ERR_CONTEXT_MISMATCH")
+	let mismatchErr = OpenAlError.New(ERR_CONTEXT_MISMATCH, "owning context is not current")
+	t.Assert(mismatchErr.IsContextMismatch())
+	t.Assert(!mismatchErr.IsInvalidHandle())
+
+	// Context pointer identity helper (None never matches).
+	t.Assert(!ContextHandlesMatch(.None, .None))
+	let p1: ?*ALCcontext = .Some(unsafe { 0x1234 as USize as *ALCcontext })
+	let p2: ?*ALCcontext = .Some(unsafe { 0x5678 as USize as *ALCcontext })
+	t.Assert(ContextHandlesMatch(p1, p1))
+	t.Assert(!ContextHandlesMatch(p1, p2))
+	t.Assert(!ContextHandlesMatch(p1, .None))
+
+	// ALsizei is signed 32-bit: reject > INT32_MAX bytes instead of truncating.
+	match ValidateBufferUpload(.Mono8, 2147483648, 44100) {
+		.Ok(_) => t.Fail("expected byte length above ALsizei range to fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateBufferUpload(.Mono8, 2147483647, 44100) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("boundary byte length should be accepted: " + e.ToString())
+	}
+	match ValidateI16SampleCount(1073741824) {
+		.Ok(_) => t.Fail("expected sample count above I32 sample limit to fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+	match ValidateI16SampleCount(1073741823) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("boundary I16 sample count should be accepted: " + e.ToString())
+	}
+	match ValidateI16SampleCount(-1) {
+		.Ok(_) => t.Fail("negative sample count should fail")
+		.Err(e) => t.Assert(e.IsInvalidArgument())
+	}
+}
+
+@When(BuildTarget.OS == .Windows)
+fun HostSystemLibraryPath() -> String {
+	"kernel32.dll"
+}
+
+@When(BuildTarget.OS == .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"/usr/lib/libSystem.B.dylib"
+}
+
+@When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS)
+fun HostSystemLibraryPath() -> String {
+	"libc.so.6"
+}
+
+@Test
+fun TestLoaderContinuesPastSymbolMiss(t: ^testing.Test) {
+	let bad = HostSystemLibraryPath()
+	let cands = CandidateLibraryPaths(bad)
+	match LoadApi(bad) {
+		.Ok(api) => t.Assert(api.LibraryPath() != bad)
+		.Err(err) => {
+			t.Equal(err.code, ERR_SYMBOL_NOT_FOUND)
+			t.Assert(err.message.Contains(bad))
+			// A non-empty explicit path is exact and must not fall back to defaults.
+			t.Assert(!err.message.Contains(cands[cands.Len() - 1]))
+		}
+	}
+}
+
+@Test
+fun TestConcurrentDefaultLoader(t: ^testing.Test) {
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 8 {
+		tasks.Push(spawn {
+			match LoadApi("") {
+				.Ok(api) => api.Handle() as USize as I64
+				.Err(_) => 0
+			}
+		})
+		i += 1
+	}
+	var first: I64 = -1
+	for tk in tasks {
+		let h = tk.Join()
+		if first == -1 {
+			first = h
+		} else {
+			t.Equal(h, first)
+		}
+	}
+}
+
+@Test
+fun TestLoadLibraryFromEmptyPathUsesFreshHandle(t: ^testing.Test) {
+	if !IsAvailable() { return }
+	let before = LoadedLibraryPath()
+	let beforeApi = match LoadApi("") {
+		.Ok(api) => api
+		.Err(e) => {
+			t.Fail("LoadApi before reload failed: " + e.ToString())
+			return
+		}
+	}
+	match LoadLibraryFrom("") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("LoadLibraryFrom empty failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(LoadedLibraryPath().Len() > 0)
+	t.Equal(LoadedLibraryPath(), before)
+	// Retired handle must stay mapped: old API remains callable after hot swap.
+	_ = beforeApi.alGetError()
+	// Cached API must remain usable after replacing the default handle.
+	match LoadApi("") {
+		.Ok(api) => t.Assert(api.LibraryPath().Len() > 0)
+		.Err(e) => t.Fail("LoadApi after LoadLibraryFrom failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestFailedExplicitLoadPreservesLoadedState(t: ^testing.Test) {
+	let missing = "__nonexistent_openal_explicit_path__.so"
+	let defaultFirst = CandidateLibraryPaths("")[0]
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => {
+			t.Fail("expected missing explicit path to fail")
+			return
+		}
+		.Err(err) => {
+			t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+			// Only the explicit path is tried; no env/default fallback candidates.
+			t.Assert(err.message.Contains("(tried: " + missing + ")"))
+			t.Assert(!err.message.Contains(defaultFirst))
+		}
+	}
+	if !IsAvailable() {
+		t.Equal(LoadedLibraryPath(), "")
+		return
+	}
+	let beforePath = LoadedLibraryPath()
+	let beforeHandle = match LoadApi("") {
+		.Ok(api) => api.Handle() as USize as I64
+		.Err(e) => {
+			t.Fail("LoadApi failed: " + e.ToString())
+			return
+		}
+	}
+	match LoadLibraryFrom(missing) {
+		.Ok(_) => t.Fail("expected missing explicit path to fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	match LoadApi(missing) {
+		.Ok(_) => t.Fail("expected missing explicit LoadApi to fail")
+		.Err(err) => t.Equal(err.code, ERR_LIBRARY_NOT_FOUND)
+	}
+	t.Equal(LoadedLibraryPath(), beforePath)
+	match LoadApi("") {
+		.Ok(api) => t.Equal(api.Handle() as USize as I64, beforeHandle)
+		.Err(e) => t.Fail("cached API lost after failed load: " + e.ToString())
+	}
+}
+
+fun ConcurrentLoaderWorker(id: I64, iters: I64) -> I64 {
+	var ok: I64 = 1
+	var i: I64 = 0
+	for i < iters {
+		let lane = id % 4
+		if lane == 0 {
+			match LoadLibraryFrom("__missing_openal_race__.so") {
+				.Ok(_) => {
+					ok = 0
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 1 {
+			match LoadApi("") {
+				.Ok(api) => {
+					if api.LibraryPath().Len() == 0 {
+						ok = 0
+					}
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		} else if lane == 2 {
+			let avail = IsAvailable()
+			let path = LoadedLibraryPath()
+			if avail && path.Len() == 0 {
+				ok = 0
+			}
+			if !avail && path.Len() != 0 {
+				ok = 0
+			}
+		} else {
+			match LoadLibraryFrom("") {
+				.Ok(_) => {
+					if LoadedLibraryPath().Len() == 0 {
+						ok = 0
+					}
+				}
+				.Err(err) => {
+					if err.code != ERR_LIBRARY_NOT_FOUND {
+						ok = 0
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	ok
+}
+
+@Test
+fun TestConcurrentLoaderMixedCalls(t: ^testing.Test) {
+	if !IsAvailable() {
+		// Still verify concurrent missing-path failures are race-free on hosts without OpenAL.
+		let tasksNoLib: List[Task[I64]] = []
+		var j: I64 = 0
+		for j < 4 {
+			let id = j
+			tasksNoLib.Push(spawn { ConcurrentLoaderWorker(id, 16) })
+			j += 1
+		}
+		for tk in tasksNoLib {
+			t.Equal(tk.Join(), 1)
+		}
+		return
+	}
+	let tasks: List[Task[I64]] = []
+	var i: I64 = 0
+	for i < 4 {
+		let id = i
+		tasks.Push(spawn { ConcurrentLoaderWorker(id, 16) })
+		i += 1
+	}
+	for tk in tasks {
+		t.Equal(tk.Join(), 1)
 	}
 }
