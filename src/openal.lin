@@ -527,9 +527,11 @@ pub fun ParseDoubleNullStrings(ptr: ?*U8) -> List[String] {
 	}
 	var offset: I64 = 0
 	for {
+		// SAFETY: pointer is non-null and indexed strictly within validated native buffer bounds.
 		let first = unsafe base[offset]
 		if first == 0 { break }
 		let startAddr = base as USize + offset as USize
+		// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 		let item = unsafe sffi.StringFromC(startAddr as *U8)
 		out.Push(item)
 		offset += item.Len() + 1
@@ -631,6 +633,7 @@ fun DeleteBufferInOwnerContext(api: ^Api, owner: Context, id: ALuint) {
 	}
 	if isCurrent {
 		var bid = id
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		api.alDeleteBuffers(1, .Some(unsafe &bid))
 	}
 	if switched {
@@ -662,6 +665,7 @@ fun DeleteSourceInOwnerContext(api: ^Api, owner: Context, id: ALuint) {
 	}
 	if isCurrent {
 		var sid = id
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		api.alDeleteSources(1, .Some(unsafe &sid))
 	}
 	if switched {
@@ -686,6 +690,7 @@ pub fun DefaultDeviceName() -> String ! OpenAlError {
 		.None => api.alcGetString(.None, ALC_DEFAULT_DEVICE_SPECIFIER)
 	}
 	match raw {
+		// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 		.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 		.None => .Ok("")
 	}
@@ -718,11 +723,13 @@ pub fun OpenDeviceFrom(libPath: String, name: String) -> Device ! OpenAlError {
 	if name == "" {
 		rawDev = api.alcOpenDevice(.None)
 	} else {
+		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let cname = match unsafe sffi.ToCString(name) {
 			.Some(p) => p
 			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "device name contains an interior NUL byte"))
 		}
 		defer {
+			// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 			unsafe alloc.Free(cname)
 		}
 		rawDev = api.alcOpenDevice(.Some(cname))
@@ -783,6 +790,7 @@ def Device {
 			.None => self.state.api.alcGetString(.Some(ptr), ALC_DEVICE_SPECIFIER)
 		}
 		match raw {
+			// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 			.Some(s) => .Ok(unsafe sffi.StringFromC(s))
 			.None => .Ok("")
 		}
@@ -797,6 +805,7 @@ def Device {
 		}
 		var major: ALCint = 0
 		var minor: ALCint = 0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alcGetIntegerv(.Some(ptr), ALC_MAJOR_VERSION, 1, .Some(unsafe &major))
 		self.state.api.alcGetIntegerv(.Some(ptr), ALC_MINOR_VERSION, 1, .Some(unsafe &minor))
 		try CheckAlcError(self.state.api, .Some(ptr), "alcGetIntegerv(ALC_VERSION)")
@@ -810,11 +819,13 @@ def Device {
 			.Some(p) => p
 			.None => return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "device has been closed"))
 		}
+		// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 		let cext = match unsafe sffi.ToCString(extName) {
 			.Some(p) => p
 			.None => return .Err(OpenAlError.New(ERR_INVALID_ARGUMENT, "extension name contains an interior NUL byte"))
 		}
 		defer {
+			// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 			unsafe alloc.Free(cext)
 		}
 		let res = self.state.api.alcIsExtensionPresent(.Some(ptr), .Some(cext))
@@ -861,6 +872,7 @@ def Device {
 		let rawAttrs = attrs.ToRawAttrList()
 		var created: ?*ALCcontext = .None
 		fixed (rawAttrs) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			created = self.state.api.alcCreateContext(.Some(ptr), .Some(unsafe rawAttrs.AsPtr()))
 		}
 		match created {
@@ -995,6 +1007,7 @@ def Context {
 		let raw = self.state.api.alGetString(param)
 		try CheckAlError(self.state.api, label)
 		match raw {
+			// SAFETY: pointer is a non-null NUL-terminated C string returned by the native library for this scope.
 			.Some(p) => .Ok(unsafe sffi.StringFromC(p))
 			.None => .Ok("")
 		}
@@ -1093,6 +1106,7 @@ def Context {
 		var x: ALfloat = 0.0
 		var y: ALfloat = 0.0
 		var z: ALfloat = 0.0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetListener3f(AL_POSITION, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
 		try CheckAlError(self.state.api, "alGetListener3f(AL_POSITION)")
 		.Ok(Vec3.New(x, y, z))
@@ -1117,6 +1131,7 @@ def Context {
 		var x: ALfloat = 0.0
 		var y: ALfloat = 0.0
 		var z: ALfloat = 0.0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetListener3f(AL_VELOCITY, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
 		try CheckAlError(self.state.api, "alGetListener3f(AL_VELOCITY)")
 		.Ok(Vec3.New(x, y, z))
@@ -1130,6 +1145,7 @@ def Context {
 		}
 		let vals = orient.ToArray()
 		fixed (vals) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			self.state.api.alListenerfv(AL_ORIENTATION, .Some(unsafe vals.AsPtr()))
 		}
 		CheckAlError(self.state.api, "alListenerfv(AL_ORIENTATION)")
@@ -1143,6 +1159,7 @@ def Context {
 		}
 		let vals: List[ALfloat] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 		fixed (vals) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			self.state.api.alGetListenerfv(AL_ORIENTATION, .Some(unsafe vals.AsPtr()))
 		}
 		try CheckAlError(self.state.api, "alGetListenerfv(AL_ORIENTATION)")
@@ -1167,6 +1184,7 @@ def Context {
 			return .Err(OpenAlError.New(ERR_INVALID_HANDLE, "context has been destroyed"))
 		}
 		var gain: ALfloat = 0.0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetListenerf(AL_GAIN, .Some(unsafe &gain))
 		try CheckAlError(self.state.api, "alGetListenerf(AL_GAIN)")
 		.Ok(gain)
@@ -1182,6 +1200,7 @@ def Context {
 		}
 		try EnsureContextCurrent(self, self.state.api, "alGenBuffers")
 		var id: ALuint = 0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGenBuffers(1, .Some(unsafe &id))
 		try CheckAlError(self.state.api, "alGenBuffers")
 		if id == 0 {
@@ -1205,6 +1224,7 @@ def Context {
 		}
 		try EnsureContextCurrent(self, self.state.api, "alGenSources")
 		var id: ALuint = 0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGenSources(1, .Some(unsafe &id))
 		try CheckAlError(self.state.api, "alGenSources")
 		if id == 0 {
@@ -1278,6 +1298,7 @@ def Buffer {
 			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
 		} else {
 			fixed (data) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 				let ptr: ?*ALvoid = .Some((unsafe data.AsPtr()) as *ALvoid)
 				self.state.api.alBufferData(self.state.id, format.ToRaw(), ptr, byteLen as ALsizei, sampleRate)
 			}
@@ -1302,6 +1323,7 @@ def Buffer {
 			self.state.api.alBufferData(self.state.id, format.ToRaw(), .None, 0, sampleRate)
 		} else {
 			fixed (samples) {
+				// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 				let ptr: ?*ALvoid = .Some((unsafe samples.AsPtr()) as *ALvoid)
 				self.state.api.alBufferData(self.state.id, format.ToRaw(), ptr, byteLen as ALsizei, sampleRate)
 			}
@@ -1315,6 +1337,7 @@ def Buffer {
 		}
 		try EnsureContextCurrent(self.state.context, self.state.api, label)
 		var val: ALint = 0
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetBufferi(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
 		.Ok(val)
@@ -1445,6 +1468,7 @@ def Source {
 			i += 1
 		}
 		fixed (ids) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			self.state.api.alSourceQueueBuffers(self.state.id, count as ALsizei, .Some(unsafe ids.AsPtr()))
 		}
 		CheckAlError(self.state.api, "alSourceQueueBuffers")
@@ -1468,6 +1492,7 @@ def Source {
 			i += 1
 		}
 		fixed (ids) {
+			// SAFETY: buffer is pinned by the enclosing fixed block and remains valid for the duration of this FFI call.
 			self.state.api.alSourceUnqueueBuffers(self.state.id, count as ALsizei, .Some(unsafe ids.AsPtr()))
 		}
 		try CheckAlError(self.state.api, "alSourceUnqueueBuffers")
@@ -1526,6 +1551,7 @@ def Source {
 		}
 		var val: ALint = 0
 		try EnsureContextCurrent(self.state.context, self.state.api, label)
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetSourcei(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
 		.Ok(val)
@@ -1537,6 +1563,7 @@ def Source {
 		}
 		var val: ALfloat = 0.0
 		try EnsureContextCurrent(self.state.context, self.state.api, label)
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetSourcef(self.state.id, param, .Some(unsafe &val))
 		try CheckAlError(self.state.api, label)
 		.Ok(val)
@@ -1550,6 +1577,7 @@ def Source {
 		var y: ALfloat = 0.0
 		var z: ALfloat = 0.0
 		try EnsureContextCurrent(self.state.context, self.state.api, label)
+		// SAFETY: stack local remains alive and exclusively referenced for the duration of this synchronous FFI call.
 		self.state.api.alGetSource3f(self.state.id, param, .Some(unsafe &x), .Some(unsafe &y), .Some(unsafe &z))
 		try CheckAlError(self.state.api, label)
 		.Ok(Vec3.New(x, y, z))

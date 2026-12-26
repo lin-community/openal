@@ -50,25 +50,31 @@ fun unix_dlclose(handle: *ffi.CVoid) -> I32
 
 @When(BuildTarget.OS == .Windows)
 fun DynOpen(path: String) -> ?*ffi.CVoid {
+	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 	let cpath = match unsafe sffi.ToCString(path) {
 		.Some(p) => p
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cpath)
 	}
+	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
 	unsafe win_load_library(cpath)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynOpen(path: String) -> ?*ffi.CVoid {
+	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 	let cpath = match unsafe sffi.ToCString(path) {
 		.Some(p) => p
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cpath)
 	}
+	// SAFETY: cpath is a valid NUL-terminated C string for this synchronous OS dynamic loader call.
 	unsafe unix_dlopen(cpath, 1)
 }
 
@@ -80,25 +86,31 @@ fun DynOpen(path: String) -> ?*ffi.CVoid {
 
 @When(BuildTarget.OS == .Windows)
 fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
+	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 	let cname = match unsafe sffi.ToCString(name) {
 		.Some(p) => p
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cname)
 	}
+	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
 	unsafe win_get_proc_address(handle, cname)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
+	// SAFETY: allocates a NUL-terminated C string owned by this scope and released via defer alloc.Free.
 	let cname = match unsafe sffi.ToCString(name) {
 		.Some(p) => p
 		.None => return .None
 	}
 	defer {
+		// SAFETY: pointer was allocated by ToCString/TryAlloc and is freed once after C consumers finish.
 		unsafe alloc.Free(cname)
 	}
+	// SAFETY: handle is a valid loaded library handle and cname is a valid NUL-terminated C string.
 	unsafe unix_dlsym(handle, cname)
 }
 
@@ -111,11 +123,13 @@ fun DynSym(handle: *ffi.CVoid, name: String) -> ?*ffi.CVoid {
 
 @When(BuildTarget.OS == .Windows)
 fun DynClose(handle: *ffi.CVoid) {
+	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
 	_ = unsafe win_free_library(handle)
 }
 
 @When(BuildTarget.IS_UNIX)
 fun DynClose(handle: *ffi.CVoid) {
+	// SAFETY: handle was opened by DynOpen and is closed at most once when no longer referenced.
 	_ = unsafe unix_dlclose(handle)
 }
 
@@ -709,8 +723,10 @@ fun LoadApiFromHandle(handle: *ffi.CVoid, path: String) -> ^Api ! LoadError {
 	})
 }
 
+// SAFETY: global library API cache accessed exclusively while holding the loader lock.
 unsafe var gDefaultApi: ?^Api = .None
 // Retired handles stay mapped until process exit to eliminate hot-swap use-after-free.
+// SAFETY: global list of retired library handles accessed exclusively while holding the loader lock.
 unsafe var gRetiredHandles: List[*ffi.CVoid] = []
 // Channel semaphore: token present means locked, empty means unlocked.
 let gLoadLock: Channel[Bool] = Channel[Bool].New(1)
@@ -738,6 +754,7 @@ fun ReleaseLoadLock() {
 }
 
 fun RetireHandle(handle: *ffi.CVoid) {
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	unsafe {
 		gRetiredHandles.Push(handle)
 	}
@@ -757,6 +774,7 @@ fun LoadApiFromCandidates(candidates: List[String], cacheDefault: Bool) -> ^Api 
 			match LoadApiFromHandle(handle, cand) {
 				.Ok(api) => {
 					if cacheDefault {
+						// SAFETY: caller holds the loader lock serializing access to global library state.
 						unsafe {
 							gDefaultApi = .Some(api)
 						}
@@ -787,6 +805,7 @@ fun ExactOverrideCandidates(overridePath: String) -> List[String] {
 
 fun LoadApiLocked(overridePath: String) -> ^Api ! LoadError {
 	if overridePath == "" {
+		// SAFETY: caller holds the loader lock serializing access to global library state.
 		if let .Some(cached) = unsafe gDefaultApi {
 			return .Ok(cached)
 		}
@@ -814,6 +833,7 @@ pub fun LoadLibraryFrom(path: String) -> Unit ! LoadError {
 	// and the active API table is switched only after every symbol resolves.
 	let candidates = if path != "" { ExactOverrideCandidates(path) } else { CandidateLibraryPaths("") }
 	let api = try LoadApiFromCandidates(candidates, false)
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	let prev = unsafe gDefaultApi
 	unsafe {
 		gDefaultApi = .Some(api)
@@ -842,6 +862,7 @@ pub fun LoadedLibraryPath() -> String {
 	defer {
 		ReleaseLoadLock()
 	}
+	// SAFETY: caller holds the loader lock serializing access to global library state.
 	match unsafe gDefaultApi {
 		.Some(api) => api.path
 		.None => ""
@@ -859,466 +880,559 @@ def Api {
 
 	pub fun alEnable(self, capability: ALenum) {
 		let f = self.alEnable
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(capability)
 	}
 
 	pub fun alDisable(self, capability: ALenum) {
 		let f = self.alDisable
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(capability)
 	}
 
 	pub fun alIsEnabled(self, capability: ALenum) -> ALboolean {
 		let f = self.alIsEnabled
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(capability)
 	}
 
 	pub fun alDopplerFactor(self, value: ALfloat) {
 		let f = self.alDopplerFactor
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(value)
 	}
 
 	pub fun alDopplerVelocity(self, value: ALfloat) {
 		let f = self.alDopplerVelocity
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(value)
 	}
 
 	pub fun alDistanceModel(self, distanceModel: ALenum) {
 		let f = self.alDistanceModel
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(distanceModel)
 	}
 
 	pub fun alGetString(self, param: ALenum) -> ?*ALchar {
 		let f = self.alGetString
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param)
 	}
 
 	pub fun alGetBooleanv(self, param: ALenum, values: ?*ALboolean) {
 		let f = self.alGetBooleanv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetIntegerv(self, param: ALenum, values: ?*ALint) {
 		let f = self.alGetIntegerv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetFloatv(self, param: ALenum, values: ?*ALfloat) {
 		let f = self.alGetFloatv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetDoublev(self, param: ALenum, values: ?*ALdouble) {
 		let f = self.alGetDoublev
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetBoolean(self, param: ALenum) -> ALboolean {
 		let f = self.alGetBoolean
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param)
 	}
 
 	pub fun alGetInteger(self, param: ALenum) -> ALint {
 		let f = self.alGetInteger
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param)
 	}
 
 	pub fun alGetFloat(self, param: ALenum) -> ALfloat {
 		let f = self.alGetFloat
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param)
 	}
 
 	pub fun alGetDouble(self, param: ALenum) -> ALdouble {
 		let f = self.alGetDouble
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param)
 	}
 
 	pub fun alGetError(self) -> ALenum {
 		let f = self.alGetError
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun alIsExtensionPresent(self, extname: ?*ALchar) -> ALboolean {
 		let f = self.alIsExtensionPresent
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(extname)
 	}
 
 	pub fun alGetProcAddress(self, fname: ?*ALchar) -> ?*ffi.CVoid {
 		let f = self.alGetProcAddress
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(fname)
 	}
 
 	pub fun alGetEnumValue(self, ename: ?*ALchar) -> ALenum {
 		let f = self.alGetEnumValue
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(ename)
 	}
 
 	pub fun alListenerf(self, param: ALenum, value: ALfloat) {
 		let f = self.alListenerf
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value)
 	}
 
 	pub fun alListener3f(self, param: ALenum, value1: ALfloat, value2: ALfloat, value3: ALfloat) {
 		let f = self.alListener3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value1, value2, value3)
 	}
 
 	pub fun alListenerfv(self, param: ALenum, values: ?*ALfloat) {
 		let f = self.alListenerfv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alListeneri(self, param: ALenum, value: ALint) {
 		let f = self.alListeneri
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value)
 	}
 
 	pub fun alListener3i(self, param: ALenum, value1: ALint, value2: ALint, value3: ALint) {
 		let f = self.alListener3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value1, value2, value3)
 	}
 
 	pub fun alListeneriv(self, param: ALenum, values: ?*ALint) {
 		let f = self.alListeneriv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetListenerf(self, param: ALenum, value: ?*ALfloat) {
 		let f = self.alGetListenerf
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value)
 	}
 
 	pub fun alGetListener3f(self, param: ALenum, value1: ?*ALfloat, value2: ?*ALfloat, value3: ?*ALfloat) {
 		let f = self.alGetListener3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value1, value2, value3)
 	}
 
 	pub fun alGetListenerfv(self, param: ALenum, values: ?*ALfloat) {
 		let f = self.alGetListenerfv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGetListeneri(self, param: ALenum, value: ?*ALint) {
 		let f = self.alGetListeneri
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value)
 	}
 
 	pub fun alGetListener3i(self, param: ALenum, value1: ?*ALint, value2: ?*ALint, value3: ?*ALint) {
 		let f = self.alGetListener3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, value1, value2, value3)
 	}
 
 	pub fun alGetListeneriv(self, param: ALenum, values: ?*ALint) {
 		let f = self.alGetListeneriv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(param, values)
 	}
 
 	pub fun alGenSources(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alGenSources
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alDeleteSources(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alDeleteSources
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alIsSource(self, source: ALuint) -> ALboolean {
 		let f = self.alIsSource
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source)
 	}
 
 	pub fun alSourcef(self, source: ALuint, param: ALenum, value: ALfloat) {
 		let f = self.alSourcef
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value)
 	}
 
 	pub fun alSource3f(self, source: ALuint, param: ALenum, value1: ALfloat, value2: ALfloat, value3: ALfloat) {
 		let f = self.alSource3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value1, value2, value3)
 	}
 
 	pub fun alSourcefv(self, source: ALuint, param: ALenum, values: ?*ALfloat) {
 		let f = self.alSourcefv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, values)
 	}
 
 	pub fun alSourcei(self, source: ALuint, param: ALenum, value: ALint) {
 		let f = self.alSourcei
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value)
 	}
 
 	pub fun alSource3i(self, source: ALuint, param: ALenum, value1: ALint, value2: ALint, value3: ALint) {
 		let f = self.alSource3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value1, value2, value3)
 	}
 
 	pub fun alSourceiv(self, source: ALuint, param: ALenum, values: ?*ALint) {
 		let f = self.alSourceiv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, values)
 	}
 
 	pub fun alGetSourcef(self, source: ALuint, param: ALenum, value: ?*ALfloat) {
 		let f = self.alGetSourcef
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value)
 	}
 
 	pub fun alGetSource3f(self, source: ALuint, param: ALenum, value1: ?*ALfloat, value2: ?*ALfloat, value3: ?*ALfloat) {
 		let f = self.alGetSource3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value1, value2, value3)
 	}
 
 	pub fun alGetSourcefv(self, source: ALuint, param: ALenum, values: ?*ALfloat) {
 		let f = self.alGetSourcefv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, values)
 	}
 
 	pub fun alGetSourcei(self, source: ALuint, param: ALenum, value: ?*ALint) {
 		let f = self.alGetSourcei
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value)
 	}
 
 	pub fun alGetSource3i(self, source: ALuint, param: ALenum, value1: ?*ALint, value2: ?*ALint, value3: ?*ALint) {
 		let f = self.alGetSource3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, value1, value2, value3)
 	}
 
 	pub fun alGetSourceiv(self, source: ALuint, param: ALenum, values: ?*ALint) {
 		let f = self.alGetSourceiv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, param, values)
 	}
 
 	pub fun alSourcePlay(self, source: ALuint) {
 		let f = self.alSourcePlay
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source)
 	}
 
 	pub fun alSourceStop(self, source: ALuint) {
 		let f = self.alSourceStop
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source)
 	}
 
 	pub fun alSourceRewind(self, source: ALuint) {
 		let f = self.alSourceRewind
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source)
 	}
 
 	pub fun alSourcePause(self, source: ALuint) {
 		let f = self.alSourcePause
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source)
 	}
 
 	pub fun alSourcePlayv(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alSourcePlayv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alSourceStopv(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alSourceStopv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alSourceRewindv(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alSourceRewindv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alSourcePausev(self, n: ALsizei, sources: ?*ALuint) {
 		let f = self.alSourcePausev
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, sources)
 	}
 
 	pub fun alSourceQueueBuffers(self, source: ALuint, nb: ALsizei, buffers: ?*ALuint) {
 		let f = self.alSourceQueueBuffers
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, nb, buffers)
 	}
 
 	pub fun alSourceUnqueueBuffers(self, source: ALuint, nb: ALsizei, buffers: ?*ALuint) {
 		let f = self.alSourceUnqueueBuffers
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(source, nb, buffers)
 	}
 
 	pub fun alGenBuffers(self, n: ALsizei, buffers: ?*ALuint) {
 		let f = self.alGenBuffers
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, buffers)
 	}
 
 	pub fun alDeleteBuffers(self, n: ALsizei, buffers: ?*ALuint) {
 		let f = self.alDeleteBuffers
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(n, buffers)
 	}
 
 	pub fun alIsBuffer(self, buffer: ALuint) -> ALboolean {
 		let f = self.alIsBuffer
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer)
 	}
 
 	pub fun alBufferData(self, buffer: ALuint, format: ALenum, data: ?*ALvoid, size: ALsizei, samplerate: ALsizei) {
 		let f = self.alBufferData
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, format, data, size, samplerate)
 	}
 
 	pub fun alBufferf(self, buffer: ALuint, param: ALenum, value: ALfloat) {
 		let f = self.alBufferf
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value)
 	}
 
 	pub fun alBuffer3f(self, buffer: ALuint, param: ALenum, value1: ALfloat, value2: ALfloat, value3: ALfloat) {
 		let f = self.alBuffer3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value1, value2, value3)
 	}
 
 	pub fun alBufferfv(self, buffer: ALuint, param: ALenum, values: ?*ALfloat) {
 		let f = self.alBufferfv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, values)
 	}
 
 	pub fun alBufferi(self, buffer: ALuint, param: ALenum, value: ALint) {
 		let f = self.alBufferi
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value)
 	}
 
 	pub fun alBuffer3i(self, buffer: ALuint, param: ALenum, value1: ALint, value2: ALint, value3: ALint) {
 		let f = self.alBuffer3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value1, value2, value3)
 	}
 
 	pub fun alBufferiv(self, buffer: ALuint, param: ALenum, values: ?*ALint) {
 		let f = self.alBufferiv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, values)
 	}
 
 	pub fun alGetBufferf(self, buffer: ALuint, param: ALenum, value: ?*ALfloat) {
 		let f = self.alGetBufferf
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value)
 	}
 
 	pub fun alGetBuffer3f(self, buffer: ALuint, param: ALenum, value1: ?*ALfloat, value2: ?*ALfloat, value3: ?*ALfloat) {
 		let f = self.alGetBuffer3f
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value1, value2, value3)
 	}
 
 	pub fun alGetBufferfv(self, buffer: ALuint, param: ALenum, values: ?*ALfloat) {
 		let f = self.alGetBufferfv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, values)
 	}
 
 	pub fun alGetBufferi(self, buffer: ALuint, param: ALenum, value: ?*ALint) {
 		let f = self.alGetBufferi
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value)
 	}
 
 	pub fun alGetBuffer3i(self, buffer: ALuint, param: ALenum, value1: ?*ALint, value2: ?*ALint, value3: ?*ALint) {
 		let f = self.alGetBuffer3i
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, value1, value2, value3)
 	}
 
 	pub fun alGetBufferiv(self, buffer: ALuint, param: ALenum, values: ?*ALint) {
 		let f = self.alGetBufferiv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(buffer, param, values)
 	}
 
 	pub fun alSpeedOfSound(self, value: ALfloat) {
 		let f = self.alSpeedOfSound
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(value)
 	}
 
 	pub fun alcCreateContext(self, device: ?*ALCdevice, attrlist: ?*ALCint) -> ?*ALCcontext {
 		let f = self.alcCreateContext
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, attrlist)
 	}
 
 	pub fun alcMakeContextCurrent(self, context: ?*ALCcontext) -> ALCboolean {
 		let f = self.alcMakeContextCurrent
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(context)
 	}
 
 	pub fun alcProcessContext(self, context: ?*ALCcontext) {
 		let f = self.alcProcessContext
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(context)
 	}
 
 	pub fun alcSuspendContext(self, context: ?*ALCcontext) {
 		let f = self.alcSuspendContext
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(context)
 	}
 
 	pub fun alcDestroyContext(self, context: ?*ALCcontext) {
 		let f = self.alcDestroyContext
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(context)
 	}
 
 	pub fun alcGetCurrentContext(self) -> ?*ALCcontext {
 		let f = self.alcGetCurrentContext
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call()
 	}
 
 	pub fun alcGetContextsDevice(self, context: ?*ALCcontext) -> ?*ALCdevice {
 		let f = self.alcGetContextsDevice
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(context)
 	}
 
 	pub fun alcOpenDevice(self, devicename: ?*ALCchar) -> ?*ALCdevice {
 		let f = self.alcOpenDevice
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(devicename)
 	}
 
 	pub fun alcCloseDevice(self, device: ?*ALCdevice) -> ALCboolean {
 		let f = self.alcCloseDevice
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device)
 	}
 
 	pub fun alcGetError(self, device: ?*ALCdevice) -> ALCenum {
 		let f = self.alcGetError
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device)
 	}
 
 	pub fun alcIsExtensionPresent(self, device: ?*ALCdevice, extname: ?*ALCchar) -> ALCboolean {
 		let f = self.alcIsExtensionPresent
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, extname)
 	}
 
 	pub fun alcGetProcAddress(self, device: ?*ALCdevice, funcname: ?*ALCchar) -> ?*ALCvoid {
 		let f = self.alcGetProcAddress
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, funcname)
 	}
 
 	pub fun alcGetEnumValue(self, device: ?*ALCdevice, enumname: ?*ALCchar) -> ALCenum {
 		let f = self.alcGetEnumValue
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, enumname)
 	}
 
 	pub fun alcGetString(self, device: ?*ALCdevice, param: ALCenum) -> ?*ALCchar {
 		let f = self.alcGetString
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, param)
 	}
 
 	pub fun alcGetIntegerv(self, device: ?*ALCdevice, param: ALCenum, size: ALCsizei, values: ?*ALCint) {
 		let f = self.alcGetIntegerv
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, param, size, values)
 	}
 
 	pub fun alcCaptureOpenDevice(self, devicename: ?*ALCchar, frequency: ALCuint, format: ALCenum, buffersize: ALCsizei) -> ?*ALCdevice {
 		let f = self.alcCaptureOpenDevice
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(devicename, frequency, format, buffersize)
 	}
 
 	pub fun alcCaptureCloseDevice(self, device: ?*ALCdevice) -> ALCboolean {
 		let f = self.alcCaptureCloseDevice
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device)
 	}
 
 	pub fun alcCaptureStart(self, device: ?*ALCdevice) {
 		let f = self.alcCaptureStart
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device)
 	}
 
 	pub fun alcCaptureStop(self, device: ?*ALCdevice) {
 		let f = self.alcCaptureStop
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device)
 	}
 
 	pub fun alcCaptureSamples(self, device: ?*ALCdevice, buffer: ?*ALCvoid, samples: ALCsizei) {
 		let f = self.alcCaptureSamples
+		// SAFETY: C function pointer resolved from the loaded native library matching its C ABI; caller guarantees valid handles and pointer bounds.
 		unsafe f.Call(device, buffer, samples)
 	}
 }
